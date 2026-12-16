@@ -55,7 +55,7 @@ fn main() -> ExitCode {
         })
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let mut config = match rix_core::load_config_with(&cli.config, &prefix, &cli.global) {
+    let mut config = match rix_server::load_config_for_run(&cli.config, &prefix, &cli.global) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("rix: [emerg] {e}");
@@ -74,7 +74,7 @@ fn main() -> ExitCode {
         return send_signal(&config, sig);
     }
 
-    run(config)
+    run(config, cli.global.clone())
 }
 
 fn print_warnings(config: &Config) {
@@ -85,12 +85,9 @@ fn print_warnings(config: &Config) {
 
 fn run_test(config: &Config, check_files: bool) -> ExitCode {
     print_warnings(config);
-    let mut errors = rix_server::check(config);
-    if check_files {
-        if let Some(http) = &config.http {
-            errors.extend(rix_server::runtime::validate(http));
-        }
-    }
+    // `check` already validates certificates, keys and htpasswd files.
+    let _ = check_files;
+    let errors = rix_server::check(config);
     if errors.is_empty() {
         println!(
             "rix: configuration file {} test is successful",
@@ -141,7 +138,7 @@ fn send_signal(config: &Config, sig: &str) -> ExitCode {
     }
 }
 
-fn run(config: Config) -> ExitCode {
+fn run(config: Config, extra: Vec<String>) -> ExitCode {
     print_warnings(&config);
     let workers = config.main.worker_processes.max(1);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -156,7 +153,7 @@ fn run(config: Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(rix_server::run(config)) {
+    match runtime.block_on(rix_server::run(config, extra)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rix: [emerg] {e}");

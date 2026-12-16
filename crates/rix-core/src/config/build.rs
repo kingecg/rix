@@ -131,10 +131,22 @@ pub fn build_config(
     prefix: &Path,
     source: &Path,
 ) -> Result<Config, ConfigError> {
+    build_config_with_plugins(directives, prefix, source, &[])
+}
+
+/// Like [`build_config`], but directives listed in `plugin_directives` are
+/// preserved on the server block instead of being reported as unknown.
+pub fn build_config_with_plugins(
+    directives: Vec<Directive>,
+    prefix: &Path,
+    source: &Path,
+    plugin_directives: &[String],
+) -> Result<Config, ConfigError> {
     let b = Builder {
         prefix,
         warnings: Vec::new(),
         upstreams: HashMap::new(),
+        plugin_directives,
     };
     b.build(directives, source)
 }
@@ -143,6 +155,7 @@ struct Builder<'a> {
     prefix: &'a Path,
     warnings: Vec<ConfigWarning>,
     upstreams: HashMap<String, Arc<UpstreamConf>>,
+    plugin_directives: &'a [String],
 }
 
 impl<'a> Builder<'a> {
@@ -493,6 +506,9 @@ impl<'a> Builder<'a> {
         let mut ssl: Option<SslConf> = None;
         let mut raw = ScopeConf::default();
         let mut raw_locations: Vec<&Directive> = Vec::new();
+        let known: Vec<String> = self.plugin_directives.to_vec();
+        let mut plugin_directives: Vec<PluginDirective> = Vec::new();
+        let mut saw_unknown = false;
 
         for item in block {
             match item.name.as_str() {
@@ -529,14 +545,24 @@ impl<'a> Builder<'a> {
                 }
                 _ => {
                     let handled = self.parse_scope_directive(item, &mut raw, Ctx::Server)?;
-                    if !handled && !IGNORED.contains(&item.name.as_str()) {
-                        self.warn(
-                            item,
-                            format!(
-                                "unknown directive `{}` in server context, ignored",
-                                item.name
-                            ),
-                        );
+                    if !handled {
+                        if known.iter().any(|n| n == &item.name) {
+                            plugin_directives.push(PluginDirective {
+                                name: item.name.clone(),
+                                args: item.args.clone(),
+                                file: item.file.to_string(),
+                                line: item.line,
+                            });
+                        } else if !IGNORED.contains(&item.name.as_str()) {
+                            saw_unknown = true;
+                            self.warn(
+                                item,
+                                format!(
+                                    "unknown directive `{}` in server context, ignored",
+                                    item.name
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -564,7 +590,15 @@ impl<'a> Builder<'a> {
             }
         }
         if listens.iter().any(|l| l.ssl || l.quic) && ssl.is_none() {
-            return Err(d.err("ssl listener requires ssl_certificate and ssl_certificate_key"));
+            if plugin_directives.is_empty() && !saw_unknown {
+                return Err(d.err("ssl listener requires ssl_certificate and ssl_certificate_key"));
+            }
+            // A plugin directive (e.g. `autossl`) may supply the certificate
+            // at runtime; the host turns this into a hard error if it does not.
+            self.warn(
+                d,
+                "ssl listener has no certificate; expecting a plugin to provide one",
+            );
         }
 
         let effective = ScopeConf::merged(http_scope, &raw);
@@ -588,6 +622,7 @@ impl<'a> Builder<'a> {
             ssl,
             scope: effective,
             locations,
+            plugin_directives,
             display_name,
         })
     }

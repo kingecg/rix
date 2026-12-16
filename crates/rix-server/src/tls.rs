@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -11,6 +12,10 @@ use tokio_rustls::TlsAcceptor;
 use rix_core::config::ServerName;
 
 use crate::router::ServerRuntime;
+
+/// A live certificate. Modules may replace the contents at runtime (ACME
+/// renewal) without rebuilding the listener.
+pub type CertSlot = Arc<ArcSwapOption<CertifiedKey>>;
 
 /// Install the process-wide crypto provider (idempotent).
 #[allow(deprecated)]
@@ -47,8 +52,8 @@ enum Matcher {
 }
 
 struct SniResolver {
-    entries: Vec<(Matcher, Arc<CertifiedKey>)>,
-    default: Option<Arc<CertifiedKey>>,
+    entries: Vec<(Matcher, CertSlot)>,
+    default: Option<CertSlot>,
 }
 
 impl std::fmt::Debug for SniResolver {
@@ -63,7 +68,7 @@ impl ResolvesServerCert for SniResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         if let Some(name) = hello.server_name() {
             let name = name.to_ascii_lowercase();
-            for (m, key) in &self.entries {
+            for (m, slot) in &self.entries {
                 let hit = match m {
                     Matcher::Exact(s) => *s == name,
                     Matcher::Wildcard(suffix) => {
@@ -72,12 +77,18 @@ impl ResolvesServerCert for SniResolver {
                     Matcher::Regex(re) => re.is_match(&name),
                 };
                 if hit {
-                    return Some(Arc::clone(key));
+                    if let Some(ck) = slot.load_full() {
+                        return Some(ck);
+                    }
                 }
             }
         }
-        self.default.clone()
+        self.default.as_ref().and_then(|s| s.load_full())
     }
+}
+
+pub fn static_slot(ck: CertifiedKey) -> CertSlot {
+    Arc::new(ArcSwapOption::from(Some(Arc::new(ck))))
 }
 
 /// Build a rustls `ServerConfig` for a listener, resolving certificates by SNI.
@@ -87,21 +98,29 @@ pub fn build_server_config(
     alpn: &[&[u8]],
 ) -> anyhow::Result<Arc<ServerConfig>> {
     let mut entries = Vec::new();
-    let mut default: Option<Arc<CertifiedKey>> = None;
+    let mut default: Option<CertSlot> = None;
     let mut default_is_explicit = false;
     for srv in candidates {
-        let Some(ssl) = &srv.conf.ssl else { continue };
-        let certs = load_certs(&ssl.cert)?;
-        let key = load_key(&ssl.key)?;
-        let signing = rustls::crypto::ring::sign::any_supported_type(&key)
-            .map_err(|e| anyhow::anyhow!("unsupported private key: {e}"))?;
-        let ck = Arc::new(CertifiedKey::new(certs, signing));
+        let slot = if let Some(acme) = &srv.acme {
+            Arc::clone(&acme.slot)
+        } else if let Some(ssl) = &srv.conf.ssl {
+            let certs = load_certs(&ssl.cert)?;
+            let key = load_key(&ssl.key)?;
+            let signing = rustls::crypto::ring::sign::any_supported_type(&key)
+                .map_err(|e| anyhow::anyhow!("unsupported private key: {e}"))?;
+            static_slot(CertifiedKey::new(certs, signing))
+        } else {
+            anyhow::bail!(
+                "server `{}`: ssl listener requires a certificate",
+                srv.conf.display_name
+            );
+        };
         if default.is_none() {
-            default = Some(Arc::clone(&ck));
+            default = Some(Arc::clone(&slot));
         }
         let is_default_listener = srv.conf.listens.iter().any(|l| l.default_server);
         if is_default_listener && !default_is_explicit {
-            default = Some(Arc::clone(&ck));
+            default = Some(Arc::clone(&slot));
             default_is_explicit = true;
         }
         for name in &srv.conf.names {
@@ -114,7 +133,7 @@ pub fn build_server_config(
                 ServerName::Regex(re) => Matcher::Regex(re.clone()),
                 _ => continue,
             };
-            entries.push((m, Arc::clone(&ck)));
+            entries.push((m, Arc::clone(&slot)));
         }
     }
     if default.is_none() {

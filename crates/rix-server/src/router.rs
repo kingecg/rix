@@ -15,6 +15,8 @@ pub struct ServerRuntime {
     pub conf: Arc<ServerConf>,
     pub access_log: Arc<rix_log::AccessLogger>,
     pub locations: Vec<Arc<LocationRt>>,
+    /// Set when a plugin requested automatic certificates (`autossl`).
+    pub acme: Option<Arc<crate::acme::AcmeRuntime>>,
 }
 
 pub struct Router {
@@ -242,12 +244,14 @@ mod tests {
             ssl: None,
             scope: ScopeConf::default(),
             locations,
+            plugin_directives: Vec::new(),
             display_name: "test".into(),
         };
         Arc::new(ServerRuntime {
             conf: Arc::new(conf),
             access_log: Arc::new(AccessLogger::new(&[], &Default::default()).unwrap()),
             locations: Vec::new(),
+            acme: None,
         })
     }
 
@@ -279,6 +283,7 @@ mod tests {
             conf: Arc::clone(&srv.conf),
             access_log: Arc::clone(&srv.access_log),
             locations: runtime_locations(&locs),
+            acme: None,
         };
         let router = Router::new(&[Arc::new(rt)]);
         let r = router.select_server(80, "a.com").unwrap();

@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rix_core::config::{AccessLogConf, HttpConf, LocationConf, ServerConf};
+use rix_core::config::{AccessLogConf, HttpConf, LocationConf, ServerConf, ServerName};
 use rix_log::{AccessLogger, ErrorLog};
 
+use crate::acme::AcmeRuntime;
 use crate::http::proxy::ProxyClient;
 use crate::lb::Upstream;
 use crate::plugin::PluginRegistry;
@@ -66,6 +67,7 @@ pub fn build_http_runtime(
     http: Arc<HttpConf>,
     plugins: Arc<PluginRegistry>,
     error_log: Arc<ErrorLog>,
+    prefix: &Path,
 ) -> anyhow::Result<Arc<HttpRuntime>> {
     let mut upstreams = HashMap::new();
     for (name, conf) in &http.upstreams {
@@ -83,10 +85,12 @@ pub fn build_http_runtime(
         let access_log = cache.get(&srv.scope.access_log)?;
         let locations = build_locations(&srv, &srv.locations, &mut cache, &mut auth_paths)?;
         collect_auth(&srv.scope, &mut auth_paths);
+        let acme = build_acme(srv, &plugins, &error_log, prefix)?;
         servers.push(Arc::new(ServerRuntime {
             conf: Arc::clone(srv),
             access_log,
             locations,
+            acme,
         }));
     }
 
@@ -157,6 +161,59 @@ fn build_locations(
     }
     let _ = srv;
     Ok(out)
+}
+
+/// Dispatch plugin directives for one server and set up ACME when requested.
+fn build_acme(
+    srv: &Arc<ServerConf>,
+    plugins: &Arc<PluginRegistry>,
+    error_log: &Arc<ErrorLog>,
+    prefix: &Path,
+) -> anyhow::Result<Option<Arc<AcmeRuntime>>> {
+    let outcome = plugins.on_config(srv);
+    if !outcome.errors.is_empty() {
+        anyhow::bail!("{}", outcome.errors.join("; "));
+    }
+    let has_tls = srv.listens.iter().any(|l| l.ssl || l.quic);
+    let Some(days) = outcome.acme_days else {
+        if has_tls && srv.ssl.is_none() {
+            anyhow::bail!(
+                "server `{}`: ssl listener requires a certificate (no plugin supplied one)",
+                srv.display_name
+            );
+        }
+        return Ok(None);
+    };
+    if !has_tls {
+        error_log.warn(&format!(
+            "server `{}`: automatic certificate ignored: no ssl/quic listener",
+            srv.display_name
+        ));
+        return Ok(None);
+    }
+    let domains: Vec<String> = srv
+        .names
+        .iter()
+        .filter_map(|n| match n {
+            ServerName::Exact(s) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    if domains.is_empty() {
+        anyhow::bail!(
+            "server `{}`: automatic certificate requires an exact server_name",
+            srv.display_name
+        );
+    }
+    error_log.info(&format!(
+        "server `{}`: automatic certificate enabled for `{}` (renew every {} day(s))",
+        srv.display_name,
+        domains.join(","),
+        days
+    ));
+    Ok(Some(crate::acme::runtime_for(
+        srv.id, domains, days, prefix, error_log,
+    )))
 }
 
 fn collect_auth(scope: &rix_core::config::ScopeConf, out: &mut Vec<PathBuf>) {

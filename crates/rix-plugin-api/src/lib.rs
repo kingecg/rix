@@ -110,6 +110,41 @@ pub struct RixPlugin {
 pub type PluginEntry = unsafe extern "C" fn() -> *const RixPlugin;
 
 // ---------------------------------------------------------------------------
+// Configuration-time extension point
+//
+// Kept in a separate host table (and separate optional exports) so the
+// request-time ABI above stays source/binary compatible with existing modules.
+// ---------------------------------------------------------------------------
+
+/// Host services available while the configuration is being built.
+#[repr(C)]
+pub struct RixConfigHostApi {
+    pub abi_version: u32,
+    pub log: unsafe extern "C" fn(level: i32, msg: RixStr),
+    /// Primary `server_name` of the server block being configured.
+    pub server_name: unsafe extern "C" fn(ctx: CtxPtr, out: *mut RixStr) -> i32,
+    /// `1` when the server block has an `ssl`/`quic` listener.
+    pub server_has_ssl: unsafe extern "C" fn(ctx: CtxPtr) -> i32,
+    /// Ask the host to obtain and keep a certificate for this server.
+    /// `days` is the renewal period; returns `0` on success.
+    pub acme_enable: unsafe extern "C" fn(ctx: CtxPtr, days: u32) -> i32,
+}
+
+/// Optional export: space separated list of directives handled by the module.
+pub type DirectivesFn = unsafe extern "C" fn() -> RixStr;
+
+/// Optional export: handle one configuration directive.
+///
+/// Returns `0` when the directive is not handled, `1` when it was consumed and
+/// a negative value on error.
+pub type ConfigFn = unsafe extern "C" fn(
+    host: *const RixConfigHostApi,
+    ctx: CtxPtr,
+    name: RixStr,
+    args: RixStr,
+) -> i32;
+
+// ---------------------------------------------------------------------------
 // Rust SDK
 // ---------------------------------------------------------------------------
 
@@ -119,17 +154,71 @@ pub enum Action {
     Done,
 }
 
+/// Result of handling a configuration directive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigAction {
+    Continue,
+    Done,
+    Error(String),
+}
+
 /// A third-party module. Hooks run on worker threads and must be cheap and
 /// non-blocking; use interior mutability for state (e.g. `AtomicU64`).
 pub trait RixModule: Send + Sync {
     fn init(&mut self, _params: &[String]) -> Result<(), String> {
         Ok(())
     }
+    /// Directives this module handles in `server` context, e.g. `&["autossl"]`.
+    fn directives(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Handle one of the directives returned by [`RixModule::directives`].
+    fn on_config(&self, _name: &str, _args: &[String], _cfg: &mut ConfigCtx<'_>) -> ConfigAction {
+        ConfigAction::Continue
+    }
     fn on_request(&self, _ctx: &mut PluginCtx<'_>) -> Action {
         Action::Continue
     }
     fn on_response(&self, _ctx: &mut PluginCtx<'_>) -> Action {
         Action::Continue
+    }
+}
+
+/// Configuration-time context handed to [`RixModule::on_config`].
+pub struct ConfigCtx<'a> {
+    host: &'a RixConfigHostApi,
+    ctx: CtxPtr,
+}
+
+impl<'a> ConfigCtx<'a> {
+    /// # Safety
+    /// `host` must be a valid configuration host table and `ctx` the matching
+    /// configuration context for this call.
+    pub unsafe fn new(host: &'a RixConfigHostApi, ctx: CtxPtr) -> Self {
+        ConfigCtx { host, ctx }
+    }
+
+    pub fn server_name(&self) -> &'a str {
+        let mut out = RixStr::empty();
+        let rc = unsafe { (self.host.server_name)(self.ctx, &mut out) };
+        if rc == 1 {
+            unsafe { out.as_str() }
+        } else {
+            ""
+        }
+    }
+
+    pub fn server_has_ssl(&self) -> bool {
+        unsafe { (self.host.server_has_ssl)(self.ctx) == 1 }
+    }
+
+    /// Request automatic certificate management for this server.
+    pub fn acme_enable(&mut self, days: u32) -> bool {
+        unsafe { (self.host.acme_enable)(self.ctx, days) == 0 }
+    }
+
+    pub fn log(&self, level: i32, msg: &str) {
+        unsafe { (self.host.log)(level, RixStr::from_static_str(msg)) }
     }
 }
 
@@ -372,6 +461,69 @@ macro_rules! rix_export_plugin {
         #[no_mangle]
         pub unsafe extern "C" fn rix_plugin_entry() -> *const $crate::RixPlugin {
             &RIX_PLUGIN_DESC
+        }
+
+        static RIX_PLUGIN_DIRECTIVE_LIST: ::std::sync::OnceLock<::std::ffi::CString> =
+            ::std::sync::OnceLock::new();
+
+        unsafe extern "C" fn rix_plugin_directives_impl() -> $crate::RixStr {
+            let text = {
+                let module: ::std::boxed::Box<dyn $crate::RixModule> =
+                    ::std::boxed::Box::new($ctor);
+                module.directives().join(" ")
+            };
+            let c = RIX_PLUGIN_DIRECTIVE_LIST
+                .get_or_init(|| ::std::ffi::CString::new(text).unwrap_or_default());
+            $crate::RixStr {
+                ptr: c.as_ptr() as *const u8,
+                len: c.as_bytes().len(),
+            }
+        }
+
+        /// Optional ABI export: directives handled by this module.
+        #[no_mangle]
+        pub unsafe extern "C" fn rix_plugin_directives() -> $crate::RixStr {
+            unsafe { rix_plugin_directives_impl() }
+        }
+
+        unsafe extern "C" fn rix_plugin_config_impl(
+            host: *const $crate::RixConfigHostApi,
+            ctx: $crate::CtxPtr,
+            name: $crate::RixStr,
+            args: $crate::RixStr,
+        ) -> i32 {
+            let (Some(host), Some(module)) = (host.as_ref(), RIX_PLUGIN_STATE.module()) else {
+                return -1;
+            };
+            let name = name.as_str().to_string();
+            let parsed: ::std::vec::Vec<::std::string::String> = args
+                .as_str()
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                let mut cfg = unsafe { $crate::ConfigCtx::new(host, ctx) };
+                match module.on_config(&name, &parsed, &mut cfg) {
+                    $crate::ConfigAction::Continue => 0,
+                    $crate::ConfigAction::Done => 1,
+                    $crate::ConfigAction::Error(msg) => {
+                        cfg.log($crate::LOG_ERROR, &msg);
+                        -2
+                    }
+                }
+            }));
+            result.unwrap_or(-2)
+        }
+
+        /// Optional ABI export: handle one configuration directive.
+        #[no_mangle]
+        pub unsafe extern "C" fn rix_plugin_config(
+            host: *const $crate::RixConfigHostApi,
+            ctx: $crate::CtxPtr,
+            name: $crate::RixStr,
+            args: $crate::RixStr,
+        ) -> i32 {
+            unsafe { rix_plugin_config_impl(host, ctx, name, args) }
         }
     };
 }

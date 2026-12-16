@@ -42,3 +42,6 @@ subtle = { workspace = true }
 anyhow = { workspace = true }
 tower-service = "0.3"
 webpki-roots = "1"
+instant-acme = { workspace = true }
+rcgen = { workspace = true }
+serde_json = { workspace = true }

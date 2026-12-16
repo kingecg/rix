@@ -74,12 +74,26 @@ pub fn load_config_with(
     prefix: &Path,
     extra: &[String],
 ) -> Result<Config, ConfigError> {
+    load_config_with_plugins(path, prefix, extra, &[])
+}
+
+/// Parse a configuration file knowing which directives are owned by plugins.
+///
+/// Those directives are preserved on the server block (`autossl`, ...) instead
+/// of being dropped as unknown. Callers typically parse once to discover
+/// `load_module`, load the modules, then re-parse with their directive names.
+pub fn load_config_with_plugins(
+    path: &Path,
+    prefix: &Path,
+    extra: &[String],
+    plugin_directives: &[String],
+) -> Result<Config, ConfigError> {
     let mut directives = parser::parse_file(path, prefix)?;
     for snippet in extra {
         let mut parsed = parser::parse_source(snippet, "command line")?;
         directives.append(&mut parsed);
     }
-    build::build_config(directives, prefix, path)
+    build::build_config_with_plugins(directives, prefix, path, plugin_directives)
 }
 
 #[cfg(test)]
@@ -136,6 +150,79 @@ mod tests {
         assert_eq!(loc.scope.add_headers.len(), 1);
         assert_eq!(loc.scope.add_headers[0].name, "X-Child");
         assert_eq!(loc.scope.proxy.set_headers.len(), 1);
+    }
+
+    #[test]
+    fn plugin_directives_are_preserved_on_the_server() {
+        let src = r#"
+        http {
+            server {
+                listen 443 ssl;
+                server_name example.com;
+                autossl 30;
+            }
+        }
+        "#;
+        let dirs = parser::parse_source(src, "test.conf").unwrap();
+        let c = build::build_config_with_plugins(
+            dirs,
+            Path::new("/tmp"),
+            Path::new("test.conf"),
+            &["autossl".to_string()],
+        )
+        .unwrap();
+        let srv = &c.http.unwrap().servers[0];
+        assert_eq!(srv.plugin_directives.len(), 1);
+        assert_eq!(srv.plugin_directives[0].name, "autossl");
+        assert_eq!(srv.plugin_directives[0].args, vec!["30"]);
+        assert!(
+            c.warnings
+                .iter()
+                .all(|w| !w.message.contains("unknown directive `autossl`")),
+            "warnings: {:?}",
+            c.warnings
+        );
+    }
+
+    #[test]
+    fn unknown_directive_allows_missing_certificate_before_plugins_load() {
+        // First pass: directive names are not known yet, but an unknown
+        // directive may be supplied by a plugin, so no hard error.
+        let dirs = parser::parse_source(
+            r#"
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name example.com;
+                    autossl 30;
+                }
+            }
+            "#,
+            "test.conf",
+        )
+        .unwrap();
+        let c = build::build_config(dirs, Path::new("/tmp"), Path::new("test.conf")).unwrap();
+        let srv = &c.http.unwrap().servers[0];
+        assert!(srv.ssl.is_none());
+        assert!(srv.plugin_directives.is_empty());
+    }
+
+    #[test]
+    fn ssl_listener_without_certificate_and_without_plugins_fails() {
+        let dirs = parser::parse_source(
+            r#"
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name example.com;
+                }
+            }
+            "#,
+            "test.conf",
+        )
+        .unwrap();
+        let err = build::build_config(dirs, Path::new("/tmp"), Path::new("test.conf")).unwrap_err();
+        assert!(err.message.contains("ssl listener requires"));
     }
 
     #[test]

@@ -1,0 +1,12 @@
+[package]
+name = "rix-mod-autossl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RIX module: `autossl` directive for automatic ACME certificates"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rix-plugin-api = { workspace = true }

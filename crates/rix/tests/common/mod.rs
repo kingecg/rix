@@ -34,6 +34,15 @@ impl Server {
     /// directory, launch `rix -c <dir>/nginx.conf -p <dir>` and wait until the
     /// listen port accepts connections.
     pub fn start(files: &[(&str, &str)], conf: &str, port: u16) -> Server {
+        Self::start_with_env(files, conf, port, &[])
+    }
+
+    pub fn start_with_env(
+        files: &[(&str, &str)],
+        conf: &str,
+        port: u16,
+        env: &[(&str, &str)],
+    ) -> Server {
         let dir = std::env::temp_dir().join(format!(
             "rix-e2e-{}-{}",
             std::process::id(),
@@ -50,15 +59,18 @@ impl Server {
         }
         std::fs::write(dir.join("nginx.conf"), conf).expect("write config");
         let stderr = std::fs::File::create(dir.join("rix.stderr")).expect("create stderr log");
-        let child = Command::new(bin())
+        let mut command = Command::new(bin());
+        command
             .arg("-c")
             .arg(dir.join("nginx.conf"))
             .arg("-p")
             .arg(&dir)
             .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .expect("spawn rix");
+            .stderr(Stdio::from(stderr));
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = command.spawn().expect("spawn rix");
         let server = Server { dir, port, child };
         server.wait_ready();
         server

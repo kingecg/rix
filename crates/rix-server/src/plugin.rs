@@ -10,11 +10,12 @@ use std::sync::{Arc, OnceLock};
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use http::Response;
 
-use rix_core::config::{LogLevel, ModuleParams};
+use rix_core::config::{LogLevel, ModuleParams, ServerConf};
 use rix_core::vars::VarSource;
 use rix_log::ErrorLog;
 use rix_plugin_api::{
-    CtxPtr, PluginEntry, RixCtx, RixHostApi, RixPlugin, RixStr, RIX_PLUGIN_ABI_VERSION,
+    ConfigFn, CtxPtr, DirectivesFn, PluginEntry, RixConfigHostApi, RixCtx, RixHostApi, RixPlugin,
+    RixStr, RIX_PLUGIN_ABI_VERSION,
 };
 
 use crate::http::body::RixBody;
@@ -25,7 +26,10 @@ static ERROR_LOG: OnceLock<Arc<ErrorLog>> = OnceLock::new();
 pub struct PluginInstance {
     pub name: String,
     pub version: String,
+    /// Directives claimed by this module through `rix_plugin_directives`.
+    pub directives: Vec<String>,
     desc: *const RixPlugin,
+    config: Option<ConfigFn>,
     _lib: libloading::Library,
 }
 
@@ -60,12 +64,22 @@ impl PluginRegistry {
         let mut instances = Vec::new();
         for path in modules {
             let inst = load_one(path, params, error_log)?;
-            error_log.info(&format!(
-                "loaded module `{}` {} from {}",
-                inst.name,
-                inst.version,
-                path.display()
-            ));
+            if inst.directives.is_empty() {
+                error_log.info(&format!(
+                    "loaded module `{}` {} from {}",
+                    inst.name,
+                    inst.version,
+                    path.display()
+                ));
+            } else {
+                error_log.info(&format!(
+                    "loaded module `{}` {} from {} (directives: {})",
+                    inst.name,
+                    inst.version,
+                    path.display(),
+                    inst.directives.join(" ")
+                ));
+            }
             instances.push(inst);
         }
         for p in params {
@@ -81,6 +95,94 @@ impl PluginRegistry {
 
     pub fn names(&self) -> Vec<String> {
         self.instances.iter().map(|i| i.name.clone()).collect()
+    }
+
+    /// All directives claimed by the loaded modules (deduplicated).
+    pub fn directive_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for inst in &self.instances {
+            for d in &inst.directives {
+                if !out.contains(d) {
+                    out.push(d.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Dispatch plugin-owned directives of one server block.
+    ///
+    /// Returns the ACME renewal request (when a module enabled it) and any
+    /// configuration errors, which the caller turns into a startup failure.
+    pub fn on_config(&self, srv: &ServerConf) -> ConfigOutcome {
+        let mut out = ConfigOutcome::default();
+        for d in &srv.plugin_directives {
+            let Some(inst) = self
+                .instances
+                .iter()
+                .find(|i| i.directives.iter().any(|n| n == &d.name))
+            else {
+                out.errors.push(format!(
+                    "{}:{}: no loaded module handles directive `{}`",
+                    d.file, d.line, d.name
+                ));
+                continue;
+            };
+            let Some(hook) = inst.config else {
+                out.errors.push(format!(
+                    "{}:{}: module `{}` does not implement configuration callbacks",
+                    d.file, d.line, inst.name
+                ));
+                continue;
+            };
+            let mut call = ConfigCall {
+                server_name: CString::new(srv.display_name.clone()).unwrap_or_default(),
+                has_ssl: srv.listens.iter().any(|l| l.ssl || l.quic),
+                acme_days: None,
+            };
+            let (Ok(name), Ok(args)) =
+                (CString::new(d.name.clone()), CString::new(d.args.join(" ")))
+            else {
+                out.errors.push(format!(
+                    "{}:{}: directive `{}` contains a NUL byte",
+                    d.file, d.line, d.name
+                ));
+                continue;
+            };
+            let rc = unsafe {
+                hook(
+                    &CONFIG_HOST_API as *const RixConfigHostApi,
+                    &mut call as *mut ConfigCall as CtxPtr,
+                    RixStr {
+                        ptr: name.as_ptr() as *const u8,
+                        len: name.as_bytes().len(),
+                    },
+                    RixStr {
+                        ptr: args.as_ptr() as *const u8,
+                        len: args.as_bytes().len(),
+                    },
+                )
+            };
+            match rc {
+                1 => {}
+                0 => out.errors.push(format!(
+                    "{}:{}: module `{}` did not handle directive `{}`",
+                    d.file, d.line, inst.name, d.name
+                )),
+                _ => out.errors.push(format!(
+                    "{}:{}: module `{}` rejected directive `{}`: {}",
+                    d.file,
+                    d.line,
+                    inst.name,
+                    d.name,
+                    d.args.join(" ")
+                )),
+            }
+            if call.acme_days.is_some() {
+                out.acme_days = call.acme_days;
+            }
+        }
+        out
     }
 
     /// Run request hooks. Returns a short-circuit response when a module
@@ -147,6 +249,41 @@ fn error_detail(e: &dyn std::error::Error) -> String {
     }
 }
 
+/// Discover plugin-owned directive names without running `init`.
+///
+/// Configuration is parsed before the modules are fully loaded, so this cheap
+/// probe lets `rix-core` keep those directives instead of dropping them as
+/// unknown.
+pub fn probe_directives(modules: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for path in modules {
+        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| {
+            anyhow::anyhow!(
+                "cannot load module {}: {}",
+                path.display(),
+                error_detail(&e)
+            )
+        })?;
+        let names: Vec<String> = unsafe {
+            lib.get::<DirectivesFn>(b"rix_plugin_directives\0")
+                .ok()
+                .map(|f| {
+                    f().as_str()
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for name in names {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn load_one(
     path: &Path,
     params: &[ModuleParams],
@@ -189,6 +326,20 @@ fn load_one(
     if name.is_empty() {
         anyhow::bail!("{}: plugin name is empty", path.display());
     }
+    // Optional configuration extension exports; absent in ABI v1-only modules.
+    let directives: Vec<String> = unsafe {
+        lib.get::<DirectivesFn>(b"rix_plugin_directives\0")
+            .ok()
+            .map(|f| {
+                f().as_str()
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let config: Option<ConfigFn> =
+        unsafe { lib.get::<ConfigFn>(b"rix_plugin_config\0").ok().map(|f| *f) };
     let init_params = params
         .iter()
         .find(|p| p.name == name)
@@ -211,7 +362,9 @@ fn load_one(
     Ok(PluginInstance {
         name,
         version,
+        directives,
         desc,
+        config,
         _lib: lib,
     })
 }
@@ -223,6 +376,64 @@ struct CallCtx<'a> {
     short: &'a mut Option<ShortResponse>,
     strings: Vec<CString>,
 }
+
+/// Result of dispatching plugin directives for one server block.
+#[derive(Default)]
+pub struct ConfigOutcome {
+    /// Renewal period (days) requested by an `autossl`-style directive.
+    pub acme_days: Option<u32>,
+    /// Configuration errors; any entry aborts startup/reload.
+    pub errors: Vec<String>,
+}
+
+struct ConfigCall {
+    server_name: CString,
+    has_ssl: bool,
+    acme_days: Option<u32>,
+}
+
+unsafe fn config_ref<'a>(ctx: CtxPtr) -> Option<&'a mut ConfigCall> {
+    unsafe { (ctx as *mut ConfigCall).as_mut() }
+}
+
+unsafe extern "C" fn c_server_name(ctx: CtxPtr, out: *mut RixStr) -> i32 {
+    let Some(c) = (unsafe { config_ref(ctx) }) else {
+        return 0;
+    };
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = RixStr {
+            ptr: c.server_name.as_ptr() as *const u8,
+            len: c.server_name.as_bytes().len(),
+        };
+    }
+    1
+}
+
+unsafe extern "C" fn c_has_ssl(ctx: CtxPtr) -> i32 {
+    match unsafe { config_ref(ctx) } {
+        Some(c) if c.has_ssl => 1,
+        _ => 0,
+    }
+}
+
+unsafe extern "C" fn c_acme_enable(ctx: CtxPtr, days: u32) -> i32 {
+    let Some(c) = (unsafe { config_ref(ctx) }) else {
+        return -1;
+    };
+    c.acme_days = Some(days.max(1));
+    0
+}
+
+static CONFIG_HOST_API: RixConfigHostApi = RixConfigHostApi {
+    abi_version: RIX_PLUGIN_ABI_VERSION,
+    log: h_log,
+    server_name: c_server_name,
+    server_has_ssl: c_has_ssl,
+    acme_enable: c_acme_enable,
+};
 
 fn ret_str(ctx: &mut CallCtx, value: String, out: *mut RixStr) -> i32 {
     if out.is_null() {

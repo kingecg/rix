@@ -331,12 +331,14 @@ mod tests {
             ssl: None,
             scope: ScopeConf::default(),
             locations: vec![],
+            plugin_directives: vec![],
             display_name: "example.com".into(),
         };
         let server = Arc::new(ServerRuntime {
             conf: Arc::new(conf),
             access_log: Arc::new(rix_log::AccessLogger::default()),
             locations: vec![],
+            acme: None,
         });
         ReqState::new(
             server,

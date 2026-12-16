@@ -70,6 +70,16 @@ pub struct ModuleParams {
     pub params: Vec<String>,
 }
 
+/// A directive claimed by a plugin with `rix_plugin_directives`, kept verbatim
+/// so the host can dispatch it after the module is loaded.
+#[derive(Debug, Clone)]
+pub struct PluginDirective {
+    pub name: String,
+    pub args: Vec<String>,
+    pub file: String,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct MainConf {
     pub worker_processes: usize,
@@ -557,6 +567,8 @@ pub struct ServerConf {
     pub ssl: Option<SslConf>,
     pub scope: ScopeConf,
     pub locations: Vec<LocationConf>,
+    /// Directives handled by plugins (`autossl`, ...), dispatched at runtime.
+    pub plugin_directives: Vec<PluginDirective>,
     pub display_name: String,
 }
 

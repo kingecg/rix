@@ -3,6 +3,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod acme;
 pub mod http;
 pub mod http3;
 pub mod lb;
@@ -28,7 +29,23 @@ use crate::runtime::HttpRuntime;
 pub struct ReloadCtx {
     pub source: PathBuf,
     pub prefix: PathBuf,
+    pub extra: Vec<String>,
     pub error_log: Arc<ErrorLog>,
+}
+
+/// Load a configuration, letting plugin-provided directives survive parsing.
+///
+/// A first pass discovers `load_module`, the modules report their directive
+/// names, and the configuration is parsed again with those names known.
+pub fn load_config_for_run(path: &Path, prefix: &Path, extra: &[String]) -> anyhow::Result<Config> {
+    let first = rix_core::load_config_with(path, prefix, extra)?;
+    let names = plugin::probe_directives(&first.main.load_modules)?;
+    if names.is_empty() {
+        return Ok(first);
+    }
+    Ok(rix_core::load_config_with_plugins(
+        path, prefix, extra, &names,
+    )?)
 }
 
 /// Build a full HTTP runtime snapshot from a configuration file.
@@ -41,11 +58,16 @@ pub fn build_http_from_config(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("configuration has no `http` block"))?;
     let plugins = PluginRegistry::load(&config.main.load_modules, &http.plugins, error_log)?;
-    runtime::build_http_runtime(Arc::new(http.clone()), plugins, Arc::clone(error_log))
+    runtime::build_http_runtime(
+        Arc::new(http.clone()),
+        plugins,
+        Arc::clone(error_log),
+        &config.prefix,
+    )
 }
 
 /// Run the server until a termination signal arrives.
-pub async fn run(config: Config) -> anyhow::Result<()> {
+pub async fn run(config: Config, extra: Vec<String>) -> anyhow::Result<()> {
     tls::init_crypto();
     let error_log = ErrorLog::new(&config.main.error_log)?;
     for w in &config.warnings {
@@ -73,6 +95,11 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     if let (Some(shared), Some(initial)) = (&shared, &http_rt) {
         let handles = listen::start(Arc::clone(shared), Arc::clone(initial)).await?;
         error_log.info(&format!("rix started with {} listener(s)", handles.len()));
+        for srv in &initial.servers {
+            if let Some(acme) = &srv.acme {
+                acme::spawn_once(Arc::clone(acme));
+            }
+        }
     }
 
     if let Some(sc) = &config.stream {
@@ -90,6 +117,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         &ReloadCtx {
             source,
             prefix,
+            extra,
             error_log: Arc::clone(&error_log),
         },
         config.main.worker_shutdown_timeout,
@@ -179,38 +207,67 @@ async fn wait_for_signals(
 }
 
 fn reload(ctx: &ReloadCtx) -> anyhow::Result<Arc<HttpRuntime>> {
-    let config = rix_core::load_config(&ctx.source, &ctx.prefix)?;
+    let config = load_config_for_run(&ctx.source, &ctx.prefix, &ctx.extra)?;
     for w in &config.warnings {
         ctx.error_log.warn(&format!("{w}"));
     }
-    build_http_from_config(&config, &ctx.error_log)
+    let rt = build_http_from_config(&config, &ctx.error_log)?;
+    for srv in &rt.servers {
+        if let Some(acme) = &srv.acme {
+            acme::spawn_once(Arc::clone(acme));
+        }
+    }
+    Ok(rt)
 }
 
 /// Parse and validate a configuration without binding sockets.
 pub fn check(config: &Config) -> Vec<String> {
     let mut errors = Vec::new();
+    let registry = match load_plugins_for_check(config) {
+        Ok(r) => r,
+        Err(e) => {
+            errors.push(format!("plugin: {e}"));
+            None
+        }
+    };
     if let Some(http) = &config.http {
         errors.extend(runtime::validate(http));
         for srv in &http.servers {
-            for l in &srv.listens {
-                if l.quic && srv.ssl.is_none() {
-                    errors.push(format!(
-                        "server `{}`: quic listener requires TLS certificates",
+            let has_tls = srv.listens.iter().any(|l| l.ssl || l.quic);
+            let outcome = registry.as_ref().map(|r| r.on_config(srv));
+            let mut plugin_failed = false;
+            if let Some(outcome) = &outcome {
+                plugin_failed = !outcome.errors.is_empty();
+                errors.extend(outcome.errors.iter().cloned());
+            }
+            let acme_days = outcome.and_then(|o| o.acme_days);
+            if has_tls && srv.ssl.is_none() && !plugin_failed {
+                match acme_days {
+                    Some(_) => {
+                        let has_exact = srv.names.iter().any(|n| {
+                            matches!(n, rix_core::config::ServerName::Exact(s) if !s.is_empty())
+                        });
+                        if !has_exact {
+                            errors.push(format!(
+                                "server `{}`: automatic certificate requires an exact server_name",
+                                srv.display_name
+                            ));
+                        }
+                    }
+                    None => errors.push(format!(
+                        "server `{}`: ssl listener requires ssl_certificate and ssl_certificate_key",
                         srv.display_name
-                    ));
+                    )),
                 }
             }
         }
     }
-    errors.extend(check_plugins(config));
     errors
 }
 
-/// Load `load_module` libraries so `rix -t` catches missing files, ABI
-/// mismatches and failing `init` hooks before the server starts.
-fn check_plugins(config: &Config) -> Vec<String> {
+fn load_plugins_for_check(config: &Config) -> anyhow::Result<Option<Arc<PluginRegistry>>> {
     if config.main.load_modules.is_empty() {
-        return Vec::new();
+        return Ok(None);
     }
     let empty: Vec<rix_core::config::ModuleParams> = Vec::new();
     let params = config
@@ -219,10 +276,11 @@ fn check_plugins(config: &Config) -> Vec<String> {
         .map(|h| h.plugins.as_slice())
         .unwrap_or(&empty);
     let log = ErrorLog::stderr(rix_core::config::LogLevel::Error);
-    match PluginRegistry::load(&config.main.load_modules, params, &log) {
-        Ok(_) => Vec::new(),
-        Err(e) => vec![format!("plugin: {e}")],
-    }
+    Ok(Some(PluginRegistry::load(
+        &config.main.load_modules,
+        params,
+        &log,
+    )?))
 }
 
 /// Helper used by the CLI to resolve a relative path against the prefix.

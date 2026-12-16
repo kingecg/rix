@@ -37,6 +37,13 @@ pub async fn handle(
     body: RixBody,
     on_upgrade: Option<OnUpgrade>,
 ) -> Response<RixBody> {
+    // ACME HTTP-01 validation is answered before vhost/plugin processing so it
+    // works even while the certificate for the domain is still pending.
+    if input.method == Method::GET {
+        if let Some(key_authorization) = crate::acme::challenge_response(input.uri.path()) {
+            return super::body::text_response(200, key_authorization, "text/plain");
+        }
+    }
     let host = input
         .headers
         .get(http::header::HOST)

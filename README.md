@@ -15,7 +15,7 @@ RIX 目标是在**配置兼容 nginx** 的前提下，提供静态托管、虚�
 - **安全**：令牌桶限流、连接数限制、CIDR 访问控制、`auth_basic`（PLAIN/SHA/apr1/bcrypt）、`valid_referers` 防盗链。
 - **四层代理**：`stream` TCP/UDP 转发，复用上游组与负载均衡。
 - **日志**：自定义 `log_format`、异步批量写入、按大小轮转、`SIGUSR1` reopen。
-- **插件**：版本化 C ABI + Rust SDK，动态加载 `.so`，支持 `on_request`/`on_response` 钩子。
+- **插件**：版本化 C ABI + Rust SDK，动态加载 `.so`，支持 `on_request`/`on_response` 钩子，以及插件自定义配置指令。
 - **运维**：`-t` 配置校验、`SIGHUP` 热重载、优雅退出。
 
 ## 项目结构
@@ -30,7 +30,8 @@ rix/
 │   ├── rix-server/        # HTTP/1.1、HTTP/2、HTTP/3、代理、stream
 │   └── rix/               # 二进制入口与端到端测试
 ├── plugins/
-│   └── rix-mod-hello/     # 示例动态库插件
+│   ├── rix-mod-hello/     # 示例动态库插件
+│   └── rix-mod-autossl/   # `autossl` 指令：ACME 自动证书
 ├── examples/              # 示例配置、静态站点、证书脚本
 ├── scripts/               # gen-cert.sh、bench.sh
 └── docs/                  # 需求、设计、开发计划
@@ -116,6 +117,15 @@ cargo build -p rix-mod-hello
 cargo run --release -- -c examples/plugin.conf
 curl -i http://127.0.0.1:8090/hello
 curl -i 'http://127.0.0.1:8090/hello?name=RIX'
+```
+
+### 自动证书（autossl）
+
+```bash
+cargo build -p rix-mod-autossl
+cargo run --release -- -c examples/autossl.conf
+# 首次签发前使用自签占位证书，签发成功后热替换
+openssl s_client -connect 127.0.0.1:9443 -servername example.com </dev/null
 ```
 
 ## 命令行
@@ -291,6 +301,84 @@ http {
 - 启动和 `SIGHUP` 热重载都会 `dlopen`；文件缺失、ABI 版本不符、`init` 返回非 0 都会导致**启动失败**，不会静默跳过。
 - `rix -t` 也会加载插件并执行 `init`，可在上线前发现路径或 ABI 问题：`rix: [emerg] plugin: cannot load module ...: No such file or directory`。
 - 升级插件：替换 `.so` 后执行 `rix -s reload`；旧实例在最后一个在途请求结束后释放。
+
+### 插件自定义配置指令
+
+插件可以声明并处理 nginx 配置中的新指令，宿主会在启动、`SIGHUP` 重载和 `rix -t` 时调用它们。扩展通过两个**可选导出符号**实现（`rix_plugin_directives` / `rix_plugin_config`），现有的 v1 插件无需任何修改。
+
+```rust
+use rix_plugin_api::{ConfigAction, ConfigCtx, RixModule};
+
+struct MyModule;
+
+impl RixModule for MyModule {
+    fn directives(&self) -> &'static [&'static str] {
+        &["myswitch"]              // 声明本模块处理的指令
+    }
+
+    fn on_config(&self, name: &str, args: &[String], cfg: &mut ConfigCtx<'_>) -> ConfigAction {
+        if name != "myswitch" {
+            return ConfigAction::Continue;
+        }
+        if args.len() != 1 {
+            return ConfigAction::Error("myswitch expects one argument".into());
+        }
+        if !cfg.server_has_ssl() {
+            cfg.log(rix_plugin_api::LOG_NOTICE, "myswitch ignored: no ssl listener");
+            return ConfigAction::Done;
+        }
+        cfg.log(rix_plugin_api::LOG_NOTICE, &format!("server={}", cfg.server_name()));
+        ConfigAction::Done
+    }
+}
+
+rix_plugin_api::rix_export_plugin! {
+    name = "my_module",
+    version = "0.1.0",
+    module = MyModule,
+}
+```
+
+```nginx
+load_module modules/libmy_module.so;
+
+server {
+    listen 443 ssl;
+    server_name example.com;
+    myswitch on;                 # 插件指令，服务端配置期处理
+}
+```
+
+`ConfigCtx` 提供 `server_name()`、`server_has_ssl()`、`acme_enable(days)` 与日志；指令参数在 `rix -t` 时同样会被校验，配置错误会阻止启动。
+
+## 自动证书（autossl）
+
+内置 `rix-mod-autossl` 模块通过 ACME（HTTP-01）自动申请并续期 TLS 证书：
+
+```nginx
+load_module modules/librix_mod_autossl.so;
+
+server {
+    listen 443 ssl http2;
+    listen 443 quic;
+    server_name example.com;
+
+    autossl 30;        # 每 30 天续期一次（单位：天）
+    root html;
+}
+```
+
+行为说明：
+
+- 只有该 server 存在 `ssl`/`quic` 监听时指令才生效，否则忽略并记录 notice。
+- 不需要 `ssl_certificate`：宿主接管证书。首次签发前使用自签占位证书保证监听可用，签发成功后通过证书槽热替换，无需重启。
+- 证书与 ACME 账户保存在 `<prefix>/acme/<server-id>/`（`cert.pem`、`key.pem`、`account.json`）。
+- 启动时若已存在证书且未超过续期周期则直接复用；否则异步签发，失败每 5 分钟重试。
+- 域名取自 `server_name`，必须是精确域名（不支持通配）；HTTP-01 需要 80 端口可被公网访问。
+- 可选环境变量：`RIX_ACME_EMAIL`（账户联系邮箱）、`RIX_ACME_DIRECTORY`（默认 Let's Encrypt 生产目录，测试可用 Pebble/staging）。
+- `rix -t` 只校验指令参数，不发起网络请求；修改 `autossl` 周期后需要重启（reload 不重建监听）。
+
+示例见 [examples/autossl.conf](examples/autossl.conf)。
 
 ## 测试
 

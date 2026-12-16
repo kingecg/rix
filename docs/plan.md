@@ -117,9 +117,11 @@
 - [x] 宿主：`dlopen`、ABI 校验、参数传递、`catch_unwind`、`on_request`/`on_response`
 - [x] `load_module` / `rix_module` 配置
 - [x] 示例插件 `rix-mod-hello`：改请求头、读变量、短路响应、追加响应头
-- [x] 测试：加载、生效（ABI 不匹配在加载期拒绝）
+- [x] 插件自定义配置指令：`rix_plugin_directives` / `rix_plugin_config` 可选导出 + 配置期宿主表
+- [x] `rix-mod-autossl`：`autossl <days>` 指令、ACME 自动签发/续期、自签占位证书、证书热替换
+- [x] 测试：加载、生效、`-t` 校验插件指令、autossl 占位证书与无 ssl 忽略
 
-**验收**：`crates/rix/tests/e2e_stream.rs::dynamic_module_hooks` 通过；`cargo build -p rix-mod-hello` 产出 `librix_mod_hello.so`。
+**验收**：`crates/rix/tests/e2e_stream.rs::dynamic_module_hooks`、`crates/rix/tests/e2e_autossl.rs` 通过；`cargo build -p rix-mod-hello -p rix-mod-autossl` 产出动态库。
 
 ## M9 测试、性能与文档
 
@@ -134,7 +136,7 @@
 
 ## 实现状态与已知限制
 
-- 当前测试规模：`cargo test --workspace` 共 63 个测试通过（含 16 个端到端测试）。
+- 当前测试规模：`cargo test --workspace` 共 74 个测试通过（含 17 个端到端测试）。
 - `h3` 仍为 0.0.x，HTTP/3 请求体在 handler 前一次性聚合，受 `client_max_body_size` 约束。
 - `error_page 404 /404.html` 保留原状态码；`error_page 404 =200 /404.html` 才改写状态。
 - `gzip` 仅在响应状态 200、未自带 `Content-Encoding` 且长度达到 `gzip_min_length` 时启用；启用后移除 `Content-Length` 改为流式输出。
@@ -142,5 +144,8 @@
 - 插件 `rix_module` 参数按空白切分，含空格的参数值需由模块自行约定（示例使用单值）。
 - 插件无默认目录，必须用 `load_module` 显式声明（相对路径基于 prefix）；一个 `.so` 只支持一个实例。
 - `rix -t` 会加载插件并执行 `init`，`init` 不应依赖监听端口等运行期资源。
+- 插件自定义指令目前只在 `server` 上下文生效；`rix -t` 会调用 `on_config` 校验参数。
+- `autossl` 仅支持 HTTP-01 与精确 `server_name`，需要 80 端口可达；签发失败期间使用自签占位证书。
+- `autossl` 续期周期按证书文件 mtime 计算，不解析证书 `notAfter`；修改周期需重启（reload 不重建监听）。
 - 配置文件中的未知指令按 nginx 习惯告警并忽略，出现在 `-t` 输出中。
 - 未实现：`proxy_cache`、`ssl_session_tickets` 调优、动态 upstream API、共享内存 zone 跨 worker 精确计数（限流为进程内）。

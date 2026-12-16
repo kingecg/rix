@@ -345,6 +345,48 @@ rix_export_plugin!(HelloModule::new());
 - **静态校验**：`rix -t` 会加载插件并执行 `init`，用于在上线前发现路径/ABI/初始化问题；因此 `init` 不应依赖监听端口等运行期资源。
 - **重载语义**：新配置构建出新的 `PluginRegistry` 后由 `ArcSwap` 原子替换；旧实例在最后一个在途请求释放引用后 Drop，触发 `dlclose`，因此替换 `.so` 文件后 `reload` 即可生效。
 
+### 7.4 插件自定义指令与 autossl
+
+**ABI 扩展策略**：保持 `RixPlugin` 与请求期 `RixHostApi` 布局不变，新增两个**可选导出符号**与一张独立的配置期宿主表，v1 插件无需重新编译：
+
+| 符号 / 类型 | 作用 |
+| --- | --- |
+| `rix_plugin_directives() -> RixStr` | 返回空格分隔的指令名列表，未导出表示不支持自定义指令 |
+| `rix_plugin_config(host, ctx, name, args) -> i32` | 处理一条指令；`1` 已处理、`0` 未处理、负数错误 |
+| `RixConfigHostApi` | 配置期能力：`log`、`server_name`、`server_has_ssl`、`acme_enable(days)` |
+
+**配置加载三遍式**（`rix-server::load_config_for_run`）：
+
+1. 解析配置，得到 `load_module`（此时插件指令按未知指令告警并忽略；存在未知指令时允许 `ssl` 监听暂时没有证书）；
+2. `probe_directives()` 仅 `dlopen` 并读取指令名（不执行 `init`，避免副作用）；
+3. 带指令名重新解析，插件指令保留在 `ServerConf.plugin_directives`，运行时按名字分发到对应模块的 `on_config`。
+
+**autossl 数据流**：
+
+```
+server { listen 443 ssl; server_name example.com; autossl 30; }
+        │
+        ├─ core：保留 plugin_directives，无证书仅告警
+        ├─ runtime：PluginRegistry::on_config → 插件校验 30 天 → host.acme_enable(30)
+        ├─ runtime::build_acme → AcmeRuntime { domains, days, slot, storage }
+        ├─ tls：slot 无证书 → rcgen 自签占位 → SniResolver 引用 slot
+        └─ acme::spawn_once → 后台签发/续期 → 写入 cert.pem/key.pem → slot.store(新证书)
+```
+
+**证书热替换**：`SniResolver` 的每个条目持有 `Arc<ArcSwapOption<CertifiedKey>>`，`resolve()` 每次握手读取当前值；ACME 签发成功后原子替换，已建立的连接不受影响，也不需要重建监听。
+
+**ACME 流程**（`instant-acme`，HTTP-01）：
+
+1. 账户：读取 `acme/<id>/account.json`，缺失则创建并 0600 落盘；
+2. 下单：`NewOrder`（每个精确 `server_name` 一个 identifier）；
+3. 挑战：把 `token → key_authorization` 写入进程内映射，调用 `set_ready`；HTTP handler 在 vhost/插件之前拦截 `/.well-known/acme-challenge/<token>`；
+4. 完成：`poll_ready` → `finalize`（库生成密钥与 CSR）→ `poll_certificate`；
+5. 持久化并替换证书槽；失败则每 5 分钟重试，占位证书继续服务。
+
+**调度**：以 `cert.pem` 的 mtime 判断年龄，达到 `autossl` 天数后再次签发；任务按 `(server_id, domains, days)` 去重，`reload` 修改周期只告警、需重启生效。
+
+**限制**：仅 HTTP-01、仅精确域名；HTTP-01 依赖 80 端口可达；不解析证书 `notAfter`，周期由配置决定；ACME 失败期间浏览器会看到自签证书告警。
+
 ## 8. 依赖选型（第三方库）
 
 ### 8.1 运行时与协议栈
@@ -382,6 +424,9 @@ rix_export_plugin!(HelloModule::new());
 | `arc-swap` | 1.x | 配置热重载原子替换 | 读多写少场景优于 `RwLock` |
 | `dashmap` | 6.x | 限流桶、UDP 会话表、上游状态 | 分片锁，读多写少；备选 `moka`（带淘汰但引入后台任务） |
 | `libloading` | 0.9 | `dlopen` 插件 | 事实标准；备选 `abi_stable`（要求插件同编译器版本，违背独立编译目标） |
+| `instant-acme` | 0.8 | ACME（RFC 8555）客户端 | 纯 Rust、hyper + rustls、可选 ring 后端；自研需实现 JWS/nonce/订单轮询，风险高 |
+| `rcgen` | 0.14 | ACME 前的自签占位证书 | 与 instant-acme 共用 ring 后端，API 简单 |
+| `serde_json` | 1 | ACME 账户凭据持久化 | instant-acme 已依赖，仅用于 `account.json` |
 | `tower-service` | 0.3 | 自定义 `Connect` 的 `Service<Uri>` 契约 | hyper-util legacy 客户端要求 |
 | `webpki-roots` | 1.x | 反向代理到 HTTPS 上游时的根证书 | 免系统证书路径依赖 |
 | `tokio-util` | 0.7 | `ReaderStream`/`StreamReader` 文件与压缩流适配 | 与 tokio IO 组合自然 |
