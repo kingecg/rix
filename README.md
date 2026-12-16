@@ -251,6 +251,47 @@ http {
 }
 ```
 
+### 插件部署
+
+RIX 不扫描任何默认插件目录，遵循 nginx 语义：**每个动态库都必须用 `load_module` 显式声明**。
+
+路径解析规则：
+
+| 写法 | 解析方式 |
+| --- | --- |
+| 绝对路径 `/opt/rix/modules/libfoo.so` | 原样使用 |
+| 相对路径 `modules/libfoo.so` | 相对 **prefix**（`-p` 参数，默认为配置文件所在目录） |
+
+推荐部署布局：
+
+```
+/usr/local/rix/
+├── conf/nginx.conf
+├── logs/
+└── modules/
+    ├── libmy_module.so
+    └── libother.so
+```
+
+```nginx
+# conf/nginx.conf
+load_module modules/libmy_module.so;
+load_module modules/libother.so;
+
+http {
+    rix_module my_module key=value;
+}
+```
+
+注意事项：
+
+- 多个插件写多条 `load_module`；`rix_module` 只传参数，不负责加载库。
+- `rix_module <name>` 中的 `name` 必须等于 `.so` 内 `rix_plugin_entry()` 返回的 `name`，否则只会打印 `has no matching load_module` 告警且插件不生效。
+- 一个 `.so` 只初始化一个实例（同名 `rix_module` 仅取第一条）。
+- 启动和 `SIGHUP` 热重载都会 `dlopen`；文件缺失、ABI 版本不符、`init` 返回非 0 都会导致**启动失败**，不会静默跳过。
+- `rix -t` 也会加载插件并执行 `init`，可在上线前发现路径或 ABI 问题：`rix: [emerg] plugin: cannot load module ...: No such file or directory`。
+- 升级插件：替换 `.so` 后执行 `rix -s reload`；旧实例在最后一个在途请求结束后释放。
+
 ## 测试
 
 ```bash

@@ -337,6 +337,14 @@ rix_export_plugin!(HelloModule::new());
 
 宏生成 C 导出、`OnceLock` 实例、`Mutex` 保护初始化、panic 捕获与返回码转换。示例插件 `respond` 模式演示：读取变量、改写请求头、短路响应、追加响应头。
 
+### 7.3 部署与加载
+
+- **不设默认插件目录**：与 nginx 一致，每个库必须用 `load_module <path>` 显式声明，可多条；相对路径基于 `prefix`（`-p`，默认为配置文件目录），绝对路径原样使用。推荐统一放在 `prefix/modules/`。
+- **绑定方式**：`rix_module <name> [k=v ...]` 只提供参数，按插件名与已加载库匹配；名字来自 `.so` 内 `rix_plugin_entry()` 的 `name` 字段。名字不匹配仅告警，不生效；一个库只初始化一个实例。
+- **加载时机**：启动与 `SIGHUP` 重载时 `dlopen`。文件缺失、缺少 `rix_plugin_entry`、ABI 版本不符、`init` 返回非 0 均视为致命错误，启动失败并输出具体 `dlerror` 信息。
+- **静态校验**：`rix -t` 会加载插件并执行 `init`，用于在上线前发现路径/ABI/初始化问题；因此 `init` 不应依赖监听端口等运行期资源。
+- **重载语义**：新配置构建出新的 `PluginRegistry` 后由 `ArcSwap` 原子替换；旧实例在最后一个在途请求释放引用后 Drop，触发 `dlclose`，因此替换 `.so` 文件后 `reload` 即可生效。
+
 ## 8. 依赖选型（第三方库）
 
 ### 8.1 运行时与协议栈

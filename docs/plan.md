@@ -140,5 +140,7 @@
 - `gzip` 仅在响应状态 200、未自带 `Content-Encoding` 且长度达到 `gzip_min_length` 时启用；启用后移除 `Content-Length` 改为流式输出。
 - `try_files` 命中目录且无 index 时返回目录语义（301 / autoindex / 403），与 nginx 一致。
 - 插件 `rix_module` 参数按空白切分，含空格的参数值需由模块自行约定（示例使用单值）。
+- 插件无默认目录，必须用 `load_module` 显式声明（相对路径基于 prefix）；一个 `.so` 只支持一个实例。
+- `rix -t` 会加载插件并执行 `init`，`init` 不应依赖监听端口等运行期资源。
 - 配置文件中的未知指令按 nginx 习惯告警并忽略，出现在 `-t` 输出中。
 - 未实现：`proxy_cache`、`ssl_session_tickets` 调优、动态 upstream API、共享内存 zone 跨 worker 精确计数（限流为进程内）。

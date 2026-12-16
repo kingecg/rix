@@ -106,7 +106,7 @@ http {{
 "#,
         plugin.display()
     );
-    let _srv = Server::start(&[("html/index.html", "home")], &conf, port);
+    let srv = Server::start(&[("html/index.html", "home")], &conf, port);
 
     let r = get(port, "/");
     assert_eq!(r.status, 200);
@@ -118,4 +118,40 @@ http {{
 
     let r = get(port, "/hello?name=Bob");
     assert_eq!(r.text(), "hi Bob\n");
+
+    // `-t` loads modules, so deployment mistakes fail validation.
+    let status = std::process::Command::new(bin())
+        .arg("-t")
+        .arg("-c")
+        .arg(srv.dir.join("nginx.conf"))
+        .arg("-p")
+        .arg(&srv.dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "plugin config should pass -t");
+
+    let bad = srv.dir.join("bad.conf");
+    std::fs::write(
+        &bad,
+        "worker_processes 1;\nload_module missing/libnope.so;\nevents { worker_connections 8; }\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin())
+        .arg("-t")
+        .arg("-c")
+        .arg(&bad)
+        .arg("-p")
+        .arg(&srv.dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "missing module must fail -t");
+    let msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        msg.contains("cannot load module"),
+        "unexpected output: {msg}"
+    );
 }

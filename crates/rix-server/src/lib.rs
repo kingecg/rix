@@ -202,7 +202,27 @@ pub fn check(config: &Config) -> Vec<String> {
             }
         }
     }
+    errors.extend(check_plugins(config));
     errors
+}
+
+/// Load `load_module` libraries so `rix -t` catches missing files, ABI
+/// mismatches and failing `init` hooks before the server starts.
+fn check_plugins(config: &Config) -> Vec<String> {
+    if config.main.load_modules.is_empty() {
+        return Vec::new();
+    }
+    let empty: Vec<rix_core::config::ModuleParams> = Vec::new();
+    let params = config
+        .http
+        .as_ref()
+        .map(|h| h.plugins.as_slice())
+        .unwrap_or(&empty);
+    let log = ErrorLog::stderr(rix_core::config::LogLevel::Error);
+    match PluginRegistry::load(&config.main.load_modules, params, &log) {
+        Ok(_) => Vec::new(),
+        Err(e) => vec![format!("plugin: {e}")],
+    }
 }
 
 /// Helper used by the CLI to resolve a relative path against the prefix.

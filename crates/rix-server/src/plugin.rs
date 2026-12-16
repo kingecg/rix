@@ -139,17 +139,37 @@ impl PluginRegistry {
     }
 }
 
+/// `libloading` only prints "dlopen failed"; append the OS error behind it.
+fn error_detail(e: &dyn std::error::Error) -> String {
+    match e.source() {
+        Some(src) => format!("{e}: {src}"),
+        None => e.to_string(),
+    }
+}
+
 fn load_one(
     path: &Path,
     params: &[ModuleParams],
     error_log: &Arc<ErrorLog>,
 ) -> anyhow::Result<PluginInstance> {
-    let lib = unsafe { libloading::Library::new(path) }
-        .map_err(|e| anyhow::anyhow!("cannot load module {}: {e}", path.display()))?;
+    // libloading's Display drops the platform error detail, so unwrap the
+    // source chain to report "No such file or directory" and friends.
+    let lib = unsafe { libloading::Library::new(path) }.map_err(|e| {
+        anyhow::anyhow!(
+            "cannot load module {}: {}",
+            path.display(),
+            error_detail(&e)
+        )
+    })?;
     let desc = unsafe {
-        let entry: libloading::Symbol<PluginEntry> = lib
-            .get(b"rix_plugin_entry\0")
-            .map_err(|e| anyhow::anyhow!("{}: missing rix_plugin_entry: {e}", path.display()))?;
+        let entry: libloading::Symbol<PluginEntry> =
+            lib.get(b"rix_plugin_entry\0").map_err(|e| {
+                anyhow::anyhow!(
+                    "{}: missing rix_plugin_entry: {}",
+                    path.display(),
+                    error_detail(&e)
+                )
+            })?;
         entry()
     };
     if desc.is_null() {
