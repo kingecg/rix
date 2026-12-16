@@ -1,5 +1,6 @@
 /target
 **/target
+/dist
 examples/logs/*
 !examples/logs/.gitkeep
 examples/certs/*.crt

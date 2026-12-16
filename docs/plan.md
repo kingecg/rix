@@ -23,9 +23,10 @@
 - [x] 创建 cargo workspace：`rix-core`、`rix-log`、`rix-plugin-api`、`rix-server`、`rix`（bin）
 - [x] 统一依赖版本与 feature（tokio full、hyper http1/http2、rustls、h3/quinn）
 - [x] `#![forbid(unsafe_code)]`（`rix-plugin-api` 与 `rix-server::plugin` 局部豁免）
+- [x] 平台构建脚本：`crates/rix/build.rs` 记录目标三元组、插件动态库后缀、Windows 链接参数；`scripts/build.sh` 支持多目标构建与 `dist/<target>/` 打包
 - [x] `cargo build --workspace` 全绿
 
-**验收**：`cargo build --workspace` 成功且无警告；`cargo clippy --workspace --all-targets` 无告警。
+**验收**：`cargo build --workspace` 成功且无警告；`cargo clippy --workspace --all-targets` 无告警；`./scripts/build.sh --release` 生成可直接运行的 `dist/<target>/`。
 
 ## M1 配置子系统（rix-core）
 

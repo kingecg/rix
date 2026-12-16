@@ -33,7 +33,7 @@ rix/
 │   ├── rix-mod-hello/     # 示例动态库插件
 │   └── rix-mod-autossl/   # `autossl` 指令：ACME 自动证书
 ├── examples/              # 示例配置、静态站点、证书脚本
-├── scripts/               # gen-cert.sh、bench.sh
+├── scripts/               # build.sh、gen-cert.sh、bench.sh
 └── docs/                  # 需求、设计、开发计划
 ```
 
@@ -41,9 +41,53 @@ rix/
 
 ```bash
 cargo build --workspace --release
+./target/release/rix --version        # rix 0.1.0 (x86_64-unknown-linux-gnu, release)
+./target/release/rix --build-info     # 目标三元组、OS/架构、profile、插件后缀
 ```
 
-产物在 `target/release/rix`。
+`crates/rix/build.rs` 在编译期记录目标平台，并输出插件动态库后缀
+（Linux `.so`、macOS `.dylib`、Windows `.dll`）、Windows 的 `ws2_32`
+链接参数以及交叉编译提示。
+
+### 多目标平台构建
+
+`scripts/build.sh` 封装了多目标构建、插件打包与示例配置重写：
+
+```bash
+./scripts/build.sh                          # 本机目标，debug
+./scripts/build.sh --release                # 本机目标，release
+./scripts/build.sh --release --all          # 内置目标列表
+./scripts/build.sh --release --targets "x86_64-unknown-linux-musl aarch64-unknown-linux-gnu"
+./scripts/build.sh --targets x86_64-unknown-linux-musl --no-install
+```
+
+内置目标（`--all`）：`x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl`、
+`aarch64-unknown-linux-gnu`、`x86_64-apple-darwin`、`aarch64-apple-darwin`、
+`x86_64-pc-windows-gnu`。
+
+产物布局（示例配置中的 `load_module` 已重写为对应平台的 `../modules/...`）：
+
+```
+dist/<target>/
+├── rix                 # Windows 为 rix.exe
+├── modules/            # librix_mod_hello.so|dylib（Windows: rix_mod_hello.dll）
+│                       # librix_mod_autossl.so|dylib
+└── examples/           # 可直接运行的示例配置
+```
+
+直接运行打包结果：
+
+```bash
+cd dist/x86_64-unknown-linux-gnu
+./rix -c examples/nginx.conf
+```
+
+交叉编译需要对应平台的链接器：musl 用 `musl-gcc`，macOS 用 osxcross 或 macOS
+主机，Windows GNU 用 mingw-w64。缺少工具链时只跳过该目标并在结尾汇总失败目标；
+脚本默认通过 `rustup target add` 安装缺失的 Rust 标准库（`--no-install` 关闭）。
+
+运行时平台差异：Unix 使用 `SIGHUP`/`SIGUSR1`/`SIGQUIT`/`SIGTERM` 管理进程；
+Windows 仅响应 `Ctrl-C`，`-s reload|reopen` 不可用（需重启进程）。
 
 ## 快速开始
 

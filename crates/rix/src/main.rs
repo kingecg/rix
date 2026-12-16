@@ -9,7 +9,14 @@ use rix_core::config::Config;
 #[derive(Parser, Debug)]
 #[command(
     name = "rix",
-    version,
+    version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("RIX_TARGET_TRIPLE"),
+        ", ",
+        env!("RIX_BUILD_PROFILE"),
+        ")"
+    ),
     about = "RIX: nginx-compatible web server and reverse proxy written in Rust"
 )]
 struct Cli {
@@ -40,10 +47,26 @@ struct Cli {
     /// Validate only, but also load TLS/htpasswd files (implies -t)
     #[arg(long = "check-files")]
     check_files: bool,
+
+    /// Print build target information and exit
+    #[arg(long = "build-info")]
+    build_info: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.build_info {
+        println!("version: {}", env!("CARGO_PKG_VERSION"));
+        println!("target:  {}", env!("RIX_TARGET_TRIPLE"));
+        println!(
+            "os/arch: {}/{}",
+            env!("RIX_TARGET_OS"),
+            env!("RIX_TARGET_ARCH")
+        );
+        println!("profile: {}", env!("RIX_BUILD_PROFILE"));
+        println!("plugin:  .{}", env!("RIX_PLUGIN_EXT"));
+        return ExitCode::SUCCESS;
+    }
     let prefix = cli
         .prefix
         .clone()
