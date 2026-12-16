@@ -81,11 +81,19 @@ pub fn build_http_runtime(
     let mut auth_paths: Vec<PathBuf> = Vec::new();
 
     let mut servers = Vec::new();
+    // http-01 validation always hits port 80, whatever port the ssl server
+    // itself uses; without a plain listener there the challenge cannot be
+    // answered.
+    let plain_http_on_80 = http
+        .servers
+        .iter()
+        .flat_map(|s| s.listens.iter())
+        .any(|l| l.port == 80 && !l.quic);
     for srv in &http.servers {
         let access_log = cache.get(&srv.scope.access_log)?;
         let locations = build_locations(&srv, &srv.locations, &mut cache, &mut auth_paths)?;
         collect_auth(&srv.scope, &mut auth_paths);
-        let acme = build_acme(srv, &plugins, &error_log, prefix)?;
+        let acme = build_acme(srv, &plugins, &error_log, prefix, plain_http_on_80)?;
         servers.push(Arc::new(ServerRuntime {
             conf: Arc::clone(srv),
             access_log,
@@ -169,6 +177,7 @@ fn build_acme(
     plugins: &Arc<PluginRegistry>,
     error_log: &Arc<ErrorLog>,
     prefix: &Path,
+    plain_http_on_80: bool,
 ) -> anyhow::Result<Option<Arc<AcmeRuntime>>> {
     let outcome = plugins.on_config(srv);
     if !outcome.errors.is_empty() {
@@ -211,6 +220,13 @@ fn build_acme(
         domains.join(","),
         days
     ));
+    if !plain_http_on_80 {
+        error_log.warn(&format!(
+            "server `{}`: no plain HTTP server listens on port 80; http-01 validation will fail \
+             (add `listen 80`, or forward port 80 to a plain HTTP listener)",
+            srv.display_name
+        ));
+    }
     Ok(Some(crate::acme::runtime_for(
         srv.id, domains, days, prefix, error_log,
     )))

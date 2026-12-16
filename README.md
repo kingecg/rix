@@ -418,9 +418,28 @@ server {
 - 不需要 `ssl_certificate`：宿主接管证书。首次签发前使用自签占位证书保证监听可用，签发成功后通过证书槽热替换，无需重启。
 - 证书与 ACME 账户保存在 `<prefix>/acme/<server-id>/`（`cert.pem`、`key.pem`、`account.json`）。
 - 启动时若已存在证书且未超过续期周期则直接复用；否则异步签发，失败每 5 分钟重试。
-- 域名取自 `server_name`，必须是精确域名（不支持通配）；HTTP-01 需要 80 端口可被公网访问。
+- 域名取自 `server_name`，必须是精确域名（不支持通配）。
 - 可选环境变量：`RIX_ACME_EMAIL`（账户联系邮箱）、`RIX_ACME_DIRECTORY`（默认 Let's Encrypt 生产目录，测试可用 Pebble/staging）。
 - `rix -t` 只校验指令参数，不发起网络请求；修改 `autossl` 周期后需要重启（reload 不重建监听）。
+
+### 挑战端口（重要）
+
+`autossl` 不会自己开监听：`/.well-known/acme-challenge/<token>` 由本进程**所有明文 HTTP 监听**应答（在 vhost 匹配之前拦截），因此与 `autossl` 所在 server 的端口无关。
+
+但 CA 执行 HTTP-01 验证时**固定访问 80 端口**，所以必须让 80 端口能到达本进程：
+
+```nginx
+# 任意一个明文 server 即可，不必是配置了 autossl 的那个
+server {
+    listen 80;
+    server_name example.com;
+    location / { return 200 "ok\n"; }
+}
+```
+
+- 端口 80 需要 root 或 `CAP_NET_BIND_SERVICE`；绑定失败只告警并跳过该监听，不会中断启动。
+- 80 被其他服务占用时，可用防火墙/前置代理把外部 80 转发到 rix 的明文端口。
+- 没有可达的 80 端口时，签发会失败并每 5 分钟重试，期间一直使用自签占位证书；启动日志会给出告警。
 
 示例见 [examples/autossl.conf](examples/autossl.conf)。
 

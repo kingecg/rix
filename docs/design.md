@@ -385,7 +385,9 @@ server { listen 443 ssl; server_name example.com; autossl 30; }
 
 **调度**：以 `cert.pem` 的 mtime 判断年龄，达到 `autossl` 天数后再次签发；任务按 `(server_id, domains, days)` 去重，`reload` 修改周期只告警、需重启生效。
 
-**限制**：仅 HTTP-01、仅精确域名；HTTP-01 依赖 80 端口可达；不解析证书 `notAfter`，周期由配置决定；ACME 失败期间浏览器会看到自签证书告警。
+**挑战应答与端口**：`autossl` 不额外监听端口。`AcmeState` 维护进程内的 `token → key_authorization` 映射，HTTP handler 在 vhost/插件之前拦截 `/.well-known/acme-challenge/<token>`，因此**任意明文 HTTP 监听**都能应答，与 `autossl` 所在 server 的端口无关。但 CA 的 http-01 验证固定访问 80 端口，故配置中需有 `listen 80` 的明文 server（或由防火墙/代理把 80 转发到 rix 的明文端口）；`runtime::build_http_runtime` 在启用 autossl 却没有任何 80 端口明文监听时输出告警。
+
+**限制**：仅 HTTP-01、仅精确域名；HTTP-01 依赖 80 端口可达（`autossl` 自身端口不参与验证）；不解析证书 `notAfter`，周期由配置决定；ACME 失败期间浏览器会看到自签证书告警。
 
 ## 8. 依赖选型（第三方库）
 

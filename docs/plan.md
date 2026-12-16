@@ -146,7 +146,7 @@
 - 插件无默认目录，必须用 `load_module` 显式声明（相对路径基于 prefix）；一个 `.so` 只支持一个实例。
 - `rix -t` 会加载插件并执行 `init`，`init` 不应依赖监听端口等运行期资源。
 - 插件自定义指令目前只在 `server` 上下文生效；`rix -t` 会调用 `on_config` 校验参数。
-- `autossl` 仅支持 HTTP-01 与精确 `server_name`，需要 80 端口可达；签发失败期间使用自签占位证书。
+- `autossl` 仅支持 HTTP-01 与精确 `server_name`；挑战由任意明文 HTTP 监听应答，但 CA 固定验证 80 端口，需配置 `listen 80` 或转发 80；签发失败期间使用自签占位证书。
 - `autossl` 续期周期按证书文件 mtime 计算，不解析证书 `notAfter`；修改周期需重启（reload 不重建监听）。
 - 配置文件中的未知指令按 nginx 习惯告警并忽略，出现在 `-t` 输出中。
 - 未实现：`proxy_cache`、`ssl_session_tickets` 调优、动态 upstream API、共享内存 zone 跨 worker 精确计数（限流为进程内）。
