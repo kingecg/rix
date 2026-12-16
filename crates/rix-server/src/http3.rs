@@ -1,0 +1,123 @@
+//! HTTP/3 (QUIC) support built on `quinn` + `h3`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use http::Response;
+use http_body_util::BodyExt;
+
+use crate::http::body::full;
+use crate::http::handler::{self, ReqInput};
+use crate::runtime::HttpRuntime;
+
+static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub async fn serve(
+    endpoint: quinn::Endpoint,
+    shared: Arc<ArcSwap<HttpRuntime>>,
+) -> anyhow::Result<()> {
+    let local = endpoint.local_addr().ok();
+    while let Some(incoming) = endpoint.accept().await {
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let peer = incoming.remote_address();
+            let Ok(conn) = incoming.await else {
+                return;
+            };
+            let h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await;
+            let Ok(mut h3_conn) = h3_conn else {
+                return;
+            };
+            let local = local.unwrap_or_else(|| peer);
+            let conn_id = CONN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut requests = 0u64;
+            loop {
+                match h3_conn.accept().await {
+                    Ok(Some(resolver)) => {
+                        requests += 1;
+                        let shared = Arc::clone(&shared);
+                        let n = requests;
+                        tokio::spawn(async move {
+                            handle_request(shared, resolver, peer, local, conn_id, n).await;
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn handle_request(
+    shared: Arc<ArcSwap<HttpRuntime>>,
+    resolver: h3::server::RequestResolver<h3_quinn::Connection, bytes::Bytes>,
+    peer: std::net::SocketAddr,
+    local: std::net::SocketAddr,
+    conn_id: u64,
+    conn_requests: u64,
+) {
+    let Ok((req, mut stream)) = resolver.resolve_request().await else {
+        return;
+    };
+    let rt = shared.load_full();
+    let limit = rt.http.scope.client_max_body_size.unwrap_or(1 << 20);
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match stream.recv_data().await {
+            Ok(Some(chunk)) => {
+                use bytes::Buf;
+                let c = chunk.chunk();
+                body.extend_from_slice(c);
+                if body.len() as u64 > limit {
+                    let resp = crate::http::body::error_page_body(413);
+                    send_response(&mut stream, resp).await;
+                    return;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return,
+        }
+    }
+    let (parts, _) = req.into_parts();
+    let input = ReqInput {
+        method: parts.method,
+        uri: parts.uri,
+        version: http::Version::HTTP_3,
+        headers: parts.headers,
+        peer,
+        local,
+        scheme: "https",
+        conn_id,
+        conn_requests,
+    };
+    let resp = handler::handle(rt, input, full(body), None).await;
+    send_response(&mut stream, resp).await;
+}
+
+async fn send_response<S, B>(
+    stream: &mut h3::server::RequestStream<S, B>,
+    resp: Response<crate::http::body::RixBody>,
+) where
+    S: h3::quic::SendStream<B> + h3::quic::RecvStream,
+    B: bytes::Buf + From<bytes::Bytes>,
+{
+    let (parts, mut body) = resp.into_parts();
+    let mut head = Response::new(());
+    *head.status_mut() = parts.status;
+    *head.headers_mut() = parts.headers;
+    if stream.send_response(head).await.is_err() {
+        return;
+    }
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else { break };
+        if let Ok(data) = frame.into_data() {
+            if stream.send_data(B::from(data)).await.is_err() {
+                return;
+            }
+        }
+    }
+    let _ = stream.finish().await;
+}

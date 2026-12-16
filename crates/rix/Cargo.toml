@@ -1,0 +1,30 @@
+[package]
+name = "rix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RIX: nginx-compatible web server and reverse proxy written in Rust"
+
+[[bin]]
+name = "rix"
+path = "src/main.rs"
+
+[dependencies]
+rix-core = { workspace = true }
+rix-server = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+http = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+quinn = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }

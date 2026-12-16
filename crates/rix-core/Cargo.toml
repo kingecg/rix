@@ -1,0 +1,21 @@
+[package]
+name = "rix-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RIX core: nginx-compatible configuration parser, model, variables and utilities"
+
+[dependencies]
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+regex = { workspace = true }
+ipnet = { workspace = true }
+percent-encoding = { workspace = true }
+mime_guess = { workspace = true }
+httpdate = { workspace = true }
+glob = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]

@@ -1,0 +1,214 @@
+//! Runtime state construction: loggers, upstreams, limiters, plugins, auth files.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rix_core::config::{AccessLogConf, HttpConf, LocationConf, ServerConf};
+use rix_log::{AccessLogger, ErrorLog};
+
+use crate::http::proxy::ProxyClient;
+use crate::lb::Upstream;
+use crate::plugin::PluginRegistry;
+use crate::router::{LocationRt, Router, ServerRuntime};
+use crate::security::{ConnLimiter, Htpasswd, RateLimiter};
+
+pub struct RateLimiterInstance {
+    pub limiter: Arc<RateLimiter>,
+    pub key: String,
+}
+
+pub struct ConnLimiterInstance {
+    pub limiter: Arc<ConnLimiter>,
+    pub key: String,
+}
+
+pub struct HttpRuntime {
+    pub http: Arc<HttpConf>,
+    pub router: Router,
+    pub upstreams: HashMap<String, Arc<Upstream>>,
+    pub htpasswd: HashMap<PathBuf, Arc<Htpasswd>>,
+    pub rate_limiters: HashMap<String, RateLimiterInstance>,
+    pub conn_limiters: HashMap<String, ConnLimiterInstance>,
+    pub plugins: Arc<PluginRegistry>,
+    pub error_log: Arc<ErrorLog>,
+    pub types: HashMap<String, String>,
+    pub default_type: String,
+    pub client: Arc<ProxyClient>,
+    pub servers: Vec<Arc<ServerRuntime>>,
+    pub loggers: Vec<Arc<AccessLogger>>,
+}
+
+struct LoggerCache<'a> {
+    formats: &'a HashMap<String, rix_core::logfmt::LogFormat>,
+    map: HashMap<String, Arc<AccessLogger>>,
+}
+
+impl<'a> LoggerCache<'a> {
+    fn get(&mut self, confs: &Option<Vec<AccessLogConf>>) -> anyhow::Result<Arc<AccessLogger>> {
+        let Some(confs) = confs else {
+            return Ok(Arc::new(AccessLogger::default()));
+        };
+        if confs.is_empty() {
+            return Ok(Arc::new(AccessLogger::default()));
+        }
+        let key = format!("{confs:?}");
+        if let Some(l) = self.map.get(&key) {
+            return Ok(Arc::clone(l));
+        }
+        let logger = Arc::new(AccessLogger::new(confs, self.formats)?);
+        self.map.insert(key, Arc::clone(&logger));
+        Ok(logger)
+    }
+}
+
+pub fn build_http_runtime(
+    http: Arc<HttpConf>,
+    plugins: Arc<PluginRegistry>,
+    error_log: Arc<ErrorLog>,
+) -> anyhow::Result<Arc<HttpRuntime>> {
+    let mut upstreams = HashMap::new();
+    for (name, conf) in &http.upstreams {
+        upstreams.insert(name.clone(), Arc::new(Upstream::new(Arc::clone(conf))));
+    }
+
+    let mut cache = LoggerCache {
+        formats: &http.log_formats,
+        map: HashMap::new(),
+    };
+    let mut auth_paths: Vec<PathBuf> = Vec::new();
+
+    let mut servers = Vec::new();
+    for srv in &http.servers {
+        let access_log = cache.get(&srv.scope.access_log)?;
+        let locations = build_locations(&srv, &srv.locations, &mut cache, &mut auth_paths)?;
+        collect_auth(&srv.scope, &mut auth_paths);
+        servers.push(Arc::new(ServerRuntime {
+            conf: Arc::clone(srv),
+            access_log,
+            locations,
+        }));
+    }
+
+    let router = Router::new(&servers);
+
+    let mut htpasswd = HashMap::new();
+    for path in auth_paths {
+        let passwd = Htpasswd::load(&path)
+            .map_err(|e| anyhow::anyhow!("cannot load {}: {e}", path.display()))?;
+        htpasswd.insert(path, Arc::new(passwd));
+    }
+
+    let mut rate_limiters = HashMap::new();
+    for (name, zone) in &http.limit_req_zones {
+        rate_limiters.insert(
+            name.clone(),
+            RateLimiterInstance {
+                limiter: Arc::new(RateLimiter::new(zone.rate)),
+                key: zone.key.clone(),
+            },
+        );
+    }
+    let mut conn_limiters = HashMap::new();
+    for (name, zone) in &http.limit_conn_zones {
+        conn_limiters.insert(
+            name.clone(),
+            ConnLimiterInstance {
+                limiter: Arc::new(ConnLimiter::new()),
+                key: zone.key.clone(),
+            },
+        );
+    }
+
+    let loggers: Vec<Arc<AccessLogger>> = cache.map.values().cloned().collect();
+    Ok(Arc::new(HttpRuntime {
+        types: http.types.clone(),
+        default_type: http.default_type.clone(),
+        http,
+        router,
+        upstreams,
+        htpasswd,
+        rate_limiters,
+        conn_limiters,
+        plugins,
+        error_log,
+        client: ProxyClient::new()?,
+        servers,
+        loggers,
+    }))
+}
+
+fn build_locations(
+    srv: &Arc<ServerConf>,
+    locs: &[LocationConf],
+    cache: &mut LoggerCache,
+    auth_paths: &mut Vec<PathBuf>,
+) -> anyhow::Result<Vec<Arc<LocationRt>>> {
+    let mut out = Vec::new();
+    for loc in locs {
+        let access_log = cache.get(&loc.scope.access_log)?;
+        collect_auth(&loc.scope, auth_paths);
+        let children = build_locations(srv, &loc.children, cache, auth_paths)?;
+        out.push(Arc::new(LocationRt {
+            conf: Arc::new(loc.clone()),
+            access_log,
+            children,
+        }));
+    }
+    let _ = srv;
+    Ok(out)
+}
+
+fn collect_auth(scope: &rix_core::config::ScopeConf, out: &mut Vec<PathBuf>) {
+    if let Some(auth) = &scope.auth_basic {
+        if !auth.file.as_os_str().is_empty() {
+            out.push(auth.file.clone());
+        }
+    }
+}
+
+/// Static validation performed by `rix -t`: certificates, keys and password files.
+pub fn validate(http: &HttpConf) -> Vec<String> {
+    let mut errors = Vec::new();
+    for srv in &http.servers {
+        if let Some(ssl) = &srv.ssl {
+            if !Path::new(&ssl.cert).is_file() {
+                errors.push(format!(
+                    "server `{}`: certificate {} is not readable",
+                    srv.display_name,
+                    ssl.cert.display()
+                ));
+            }
+            if !Path::new(&ssl.key).is_file() {
+                errors.push(format!(
+                    "server `{}`: private key {} is not readable",
+                    srv.display_name,
+                    ssl.key.display()
+                ));
+            }
+        }
+        validate_scope(&srv.scope, &mut errors);
+        for l in &srv.locations {
+            validate_location(l, &mut errors);
+        }
+    }
+    errors
+}
+
+fn validate_location(loc: &LocationConf, errors: &mut Vec<String>) {
+    validate_scope(&loc.scope, errors);
+    for c in &loc.children {
+        validate_location(c, errors);
+    }
+}
+
+fn validate_scope(scope: &rix_core::config::ScopeConf, errors: &mut Vec<String>) {
+    if let Some(auth) = &scope.auth_basic {
+        if !auth.file.as_os_str().is_empty() && !auth.file.is_file() {
+            errors.push(format!(
+                "auth_basic_user_file {} is not readable",
+                auth.file.display()
+            ));
+        }
+    }
+}

@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rix-core",
+    "crates/rix-log",
+    "crates/rix-plugin-api",
+    "crates/rix-server",
+    "crates/rix",
+    "plugins/rix-mod-hello",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://gitee.com/kingecg/rix"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = [
+    "http1",
+    "http2",
+    "server",
+    "client",
+    "client-legacy",
+    "service",
+    "tokio",
+] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = [
+    "std",
+    "ring",
+    "tls12",
+    "logging",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "tls12",
+    "logging",
+] }
+rustls-pemfile = "2"
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-ring",
+    "log",
+] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+regex = "1"
+ipnet = "2"
+mime_guess = "2"
+httpdate = "1"
+percent-encoding = "2"
+base64 = "0.22"
+glob = "0.3"
+clap = { version = "4", features = ["derive"] }
+libloading = "0.9"
+dashmap = "6"
+arc-swap = "1"
+socket2 = "0.6"
+anyhow = "1"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha1 = "0.10"
+md-5 = "0.10"
+bcrypt = "0.17"
+subtle = "2"
+
+rix-core = { path = "crates/rix-core" }
+rix-log = { path = "crates/rix-log" }
+rix-plugin-api = { path = "crates/rix-plugin-api" }
+rix-server = { path = "crates/rix-server" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+opt-level = 3

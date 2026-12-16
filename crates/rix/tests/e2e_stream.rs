@@ -1,0 +1,121 @@
+//! End-to-end tests for layer-4 proxying and dynamic module loading.
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use common::*;
+
+fn stream_config(port: u16, echo: u16, uport: u16, uecho: u16) -> String {
+    format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 128; }}
+
+stream {{
+    log_format basic '$remote_addr $protocol $status $bytes_sent $bytes_received $upstream_addr';
+    access_log logs/stream.log basic;
+
+    server {{
+        listen 127.0.0.1:{port};
+        proxy_pass 127.0.0.1:{echo};
+        proxy_timeout 10s;
+    }}
+
+    server {{
+        listen 127.0.0.1:{uport} udp;
+        proxy_pass 127.0.0.1:{uecho};
+        proxy_timeout 5s;
+    }}
+}}
+"#
+    )
+}
+
+#[test]
+fn stream_tcp_and_udp_proxying() {
+    let echo = echo_tcp(false);
+    let uecho = echo_udp();
+    let port = free_port();
+    let uport = free_port();
+    let srv = Server::start(&[], &stream_config(port, echo, uport, uecho), port);
+
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.write_all(b"tcp-hello").unwrap();
+    let mut buf = [0u8; 16];
+    let n = tcp.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"tcp-hello");
+    drop(tcp);
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.send_to(b"udp-hello", ("127.0.0.1", uport)).unwrap();
+    let mut buf = [0u8; 64];
+    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"udp-hello");
+
+    wait_until(
+        || {
+            let log = srv.log("logs/stream.log");
+            log.contains("TCP 200") && log.contains("UDP 200")
+        },
+        "stream access log",
+    );
+}
+
+fn plugin_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.parent()?;
+    let path = dir.join("librix_mod_hello.so");
+    path.exists().then_some(path)
+}
+
+#[test]
+fn dynamic_module_hooks() {
+    let Some(plugin) = plugin_path() else {
+        eprintln!("skipping dynamic module test: librix_mod_hello.so not built");
+        return;
+    };
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+load_module {};
+
+events {{ worker_connections 128; }}
+
+http {{
+    default_type text/plain;
+    rix_module hello greeting=hi;
+
+    server {{
+        listen 127.0.0.1:{port};
+        root html;
+        location / {{
+            try_files $uri $uri/ =404;
+        }}
+    }}
+}}
+"#,
+        plugin.display()
+    );
+    let _srv = Server::start(&[("html/index.html", "home")], &conf, port);
+
+    let r = get(port, "/");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("x-rix-hello"), Some("1"));
+
+    let r = get(port, "/hello");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "hi world\n");
+
+    let r = get(port, "/hello?name=Bob");
+    assert_eq!(r.text(), "hi Bob\n");
+}

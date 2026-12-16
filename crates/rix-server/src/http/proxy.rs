@@ -1,0 +1,606 @@
+//! Reverse proxy: upstream selection, connection pooling, header rewriting,
+//! retries, sticky cookies and WebSocket tunnelling.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_LENGTH, HOST, SET_COOKIE, TRANSFER_ENCODING, UPGRADE};
+use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri, Version};
+use http_body_util::BodyExt;
+use hyper::upgrade::OnUpgrade;
+use hyper_util::client::legacy::connect::Connection;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use rix_core::config::{LocationMatcher, NextUpstream, ProxyPass, ScopeConf};
+use rix_core::vars::expand;
+
+use super::body::{empty, error_page_body, BoxError, RixBody};
+use super::request::ReqState;
+use crate::lb::Upstream;
+use crate::runtime::HttpRuntime;
+
+pub struct ProxyClient {
+    pub client: Client<UpstreamConnector, RixBody>,
+}
+
+impl ProxyClient {
+    #[allow(deprecated)]
+    pub fn new() -> anyhow::Result<Arc<Self>> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = UpstreamConnector {
+            tls: TlsConnector::from(Arc::new(config)),
+        };
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(64)
+            .build(connector);
+        Ok(Arc::new(ProxyClient { client }))
+    }
+}
+
+#[derive(Clone)]
+pub struct UpstreamConnector {
+    tls: TlsConnector,
+}
+
+pub enum MaybeTlsStream {
+    Plain(TcpStream),
+    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+impl AsyncRead for MaybeTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            MaybeTlsStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MaybeTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            MaybeTlsStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            MaybeTlsStream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            MaybeTlsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            MaybeTlsStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+impl Connection for MaybeTlsStream {
+    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
+        hyper_util::client::legacy::connect::Connected::new()
+    }
+}
+
+#[derive(Debug)]
+pub struct ConnectError(String);
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+impl tower_service::Service<Uri> for UpstreamConnector {
+    type Response = TokioIo<MaybeTlsStream>;
+    type Error = ConnectError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let host = uri
+                .host()
+                .ok_or_else(|| ConnectError("missing host in upstream URI".into()))?
+                .to_string();
+            let https = uri.scheme_str() == Some("https");
+            let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| ConnectError(format!("resolve {host}:{port}: {e}")))?
+                .collect();
+            let mut last_err = None;
+            let mut tcp = None;
+            for addr in addrs {
+                match TcpStream::connect(addr).await {
+                    Ok(s) => {
+                        tcp = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let tcp = tcp.ok_or_else(|| {
+                ConnectError(format!(
+                    "connect {host}:{port}: {}",
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "no address".into())
+                ))
+            })?;
+            let _ = tcp.set_nodelay(true);
+            if https {
+                let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+                    .map_err(|e| ConnectError(format!("invalid TLS SNI `{host}`: {e}")))?;
+                let stream = tls
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|e| ConnectError(format!("TLS handshake failed: {e}")))?;
+                Ok(TokioIo::new(MaybeTlsStream::Tls(stream)))
+            } else {
+                Ok(TokioIo::new(MaybeTlsStream::Plain(tcp)))
+            }
+        })
+    }
+}
+
+enum SendError {
+    Timeout,
+    Other(String),
+}
+
+fn hop_by_hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+fn upstream_path(
+    req: &ReqState,
+    pass: &ProxyPass,
+    prefix: &str,
+    matcher: &LocationMatcher,
+) -> String {
+    let path = req.uri.path();
+    let mut out = match (&pass.uri, matcher) {
+        (Some(_pu), LocationMatcher::Regex | LocationMatcher::RegexCi) => path.to_string(),
+        (Some(pu), _) => {
+            let rest = path.strip_prefix(prefix).unwrap_or(path);
+            format!("{pu}{rest}")
+        }
+        (None, _) => path.to_string(),
+    };
+    if out.is_empty() {
+        out.push('/');
+    }
+    if let Some(q) = req.uri.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+fn set_header(map: &mut HeaderMap, name: &str, value: &str) {
+    if let (Ok(n), Ok(v)) = (
+        http::header::HeaderName::from_bytes(name.as_bytes()),
+        HeaderValue::from_str(value),
+    ) {
+        map.insert(n, v);
+    }
+}
+
+fn remove_header(map: &mut HeaderMap, name: &str) {
+    if let Ok(n) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+        map.remove(n);
+    }
+}
+
+fn should_retry(conf: &[NextUpstream], status: u16, timeout: bool, error: bool) -> bool {
+    for c in conf {
+        match c {
+            NextUpstream::Off => return false,
+            NextUpstream::Timeout if timeout => return true,
+            NextUpstream::Error if error => return true,
+            NextUpstream::InvalidHeader if error => return true,
+            NextUpstream::Http500 if status == 500 => return true,
+            NextUpstream::Http502 if status == 502 => return true,
+            NextUpstream::Http503 if status == 503 => return true,
+            NextUpstream::Http504 if status == 504 => return true,
+            NextUpstream::Http403 if status == 403 => return true,
+            NextUpstream::Http404 if status == 404 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn proxy(
+    rt: &Arc<HttpRuntime>,
+    req: &mut ReqState,
+    body: RixBody,
+    on_upgrade: Option<OnUpgrade>,
+    pass: &Arc<ProxyPass>,
+    scope: &ScopeConf,
+    prefix: &str,
+    matcher: &LocationMatcher,
+) -> Response<RixBody> {
+    let upgrade_requested = req.header_str("upgrade").is_some();
+    let had_body = req
+        .header_str("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v > 0)
+        .unwrap_or(false)
+        || req.header_str("transfer-encoding").is_some();
+
+    let upstream: Option<&Arc<Upstream>> = pass
+        .upstream
+        .as_ref()
+        .and_then(|name| rt.upstreams.get(name));
+    let sticky = upstream.and_then(|u| u.conf.sticky.as_ref());
+    let sticky_token = sticky.and_then(|s| req.cookie(&s.cookie));
+    let mut sticky_hit = false;
+
+    let max_tries = if had_body {
+        1
+    } else {
+        scope.proxy.next_upstream_tries.unwrap_or(3).max(1)
+    };
+    let read_timeout = scope
+        .proxy
+        .read_timeout
+        .unwrap_or_else(|| Duration::from_secs(60));
+    let connect_timeout = scope
+        .proxy
+        .connect_timeout
+        .unwrap_or_else(|| Duration::from_secs(60));
+    let retry_conf = scope
+        .proxy
+        .next_upstream
+        .clone()
+        .unwrap_or_else(|| vec![NextUpstream::Error, NextUpstream::Timeout]);
+
+    let key = match upstream.map(|u| &u.conf.policy) {
+        Some(rix_core::config::LbPolicy::IpHash) => req.peer.ip().to_string(),
+        Some(rix_core::config::LbPolicy::Hash(tpl)) => expand(tpl, req),
+        _ => String::new(),
+    };
+
+    let mut tried: Vec<usize> = Vec::new();
+    let mut body = Some(body);
+    let mut last_status: Option<u16> = None;
+    let mut last_err: Option<SendError> = None;
+
+    for attempt in 0..max_tries {
+        let (addr, node_idx) = if let Some(up) = upstream {
+            let preselected = sticky_token
+                .as_deref()
+                .and_then(|t| up.find_by_token(t))
+                .filter(|i| up.is_node_alive(*i) && !tried.contains(i));
+            let idx = match preselected {
+                Some(i) => {
+                    sticky_hit = true;
+                    i
+                }
+                None => match up.select(&key, &tried) {
+                    Some(i) => i,
+                    None => break,
+                },
+            };
+            tried.push(idx);
+            match up.addr(idx) {
+                Some(a) => (a, Some(idx)),
+                None => break,
+            }
+        } else {
+            match pass
+                .addrs
+                .get((attempt as usize).min(pass.addrs.len().saturating_sub(1)))
+            {
+                Some(a) => (*a, None),
+                None => break,
+            }
+        };
+
+        let path = upstream_path(req, pass, prefix, matcher);
+        let uri_str = format!("{}://{}{}", pass.scheme, addr, path);
+        let Ok(uri) = uri_str.parse::<Uri>() else {
+            last_err = Some(SendError::Other(format!(
+                "invalid upstream URI `{uri_str}`"
+            )));
+            continue;
+        };
+
+        let mut headers = HeaderMap::new();
+        if scope.proxy.pass_request_headers.unwrap_or(true) {
+            for (name, value) in req.headers.iter() {
+                let n = name.as_str();
+                if n == "host" {
+                    continue;
+                }
+                if hop_by_hop(n) && !(upgrade_requested && (n == "connection" || n == "upgrade")) {
+                    continue;
+                }
+                headers.append(name.clone(), value.clone());
+            }
+        }
+        let mut xff_configured = false;
+        for (name, value) in &scope.proxy.set_headers {
+            let expanded = expand(value, req);
+            remove_header(&mut headers, name);
+            if name.eq_ignore_ascii_case("x-forwarded-for") {
+                xff_configured = true;
+            }
+            if !expanded.is_empty() {
+                set_header(&mut headers, name, &expanded);
+            }
+        }
+        if !headers.contains_key(HOST) {
+            let host = if pass.port == 80 || pass.port == 443 {
+                pass.host.clone()
+            } else {
+                format!("{}:{}", pass.host, pass.port)
+            };
+            set_header(&mut headers, "host", &host);
+        }
+        if !headers.contains_key("x-real-ip") {
+            set_header(&mut headers, "x-real-ip", &req.peer.ip().to_string());
+        }
+        if !xff_configured {
+            if !headers.contains_key("x-forwarded-for") {
+                set_header(&mut headers, "x-forwarded-for", &req.peer.ip().to_string());
+            } else {
+                let existing = headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                set_header(
+                    &mut headers,
+                    "x-forwarded-for",
+                    &format!("{existing}, {}", req.peer.ip()),
+                );
+            }
+        }
+        if !headers.contains_key("x-forwarded-proto") {
+            set_header(&mut headers, "x-forwarded-proto", req.scheme);
+        }
+        if !upgrade_requested {
+            remove_header(&mut headers, "connection");
+        }
+        if had_body {
+            headers.remove(CONTENT_LENGTH);
+            headers.remove(TRANSFER_ENCODING);
+        }
+
+        let mut builder = Request::builder()
+            .method(req.method.clone())
+            .uri(uri)
+            .version(Version::HTTP_11);
+        if let Some(h) = builder.headers_mut() {
+            *h = headers;
+        }
+        let out = match builder.body(body.take().unwrap_or_else(empty)) {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(SendError::Other(e.to_string()));
+                continue;
+            }
+        };
+
+        let started = Instant::now();
+        let send = rt.client.client.request(out);
+        let result = match tokio::time::timeout(read_timeout, send).await {
+            Ok(Ok(r)) => Ok(r),
+            Ok(Err(e)) => Err(if e.is_connect() {
+                SendError::Other(format!("connect: {e}"))
+            } else {
+                SendError::Other(e.to_string())
+            }),
+            Err(_) => Err(SendError::Timeout),
+        };
+        let _ = connect_timeout;
+
+        match result {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                let elapsed = started.elapsed().as_secs_f64();
+                if let Some(idx) = node_idx {
+                    if let Some(up) = upstream {
+                        up.report_success(idx);
+                    }
+                }
+                record_upstream(req, addr, status, elapsed);
+                last_status = Some(status);
+
+                if status >= 500
+                    && should_retry(&retry_conf, status, false, false)
+                    && attempt + 1 < max_tries
+                    && !had_body
+                {
+                    if let Some(idx) = node_idx {
+                        if let Some(up) = upstream {
+                            up.report_failure(idx);
+                        }
+                    }
+                    continue;
+                }
+
+                // WebSocket / HTTP upgrade
+                if upgrade_requested && status == 101 {
+                    let upstream_upgrade = hyper::upgrade::on(&mut resp);
+                    if let Some(client_upgrade) = on_upgrade {
+                        tokio::spawn(async move {
+                            match (client_upgrade.await, upstream_upgrade.await) {
+                                (Ok(c), Ok(u)) => {
+                                    let mut c = TokioIo::new(c);
+                                    let mut u = TokioIo::new(u);
+                                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
+                }
+
+                let (parts, incoming) = resp.into_parts();
+                let mut out_headers = parts.headers;
+                for name in [
+                    "connection",
+                    "keep-alive",
+                    "transfer-encoding",
+                    "proxy-authenticate",
+                    "proxy-authorization",
+                ] {
+                    out_headers.remove(name);
+                }
+                for h in &scope.proxy.hide_headers {
+                    out_headers.remove(h.to_ascii_lowercase().as_str());
+                }
+                if status == 101 {
+                    if let Ok(v) = HeaderValue::from_str("websocket") {
+                        out_headers.insert(UPGRADE, v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str("Upgrade") {
+                        out_headers.insert(CONNECTION, v);
+                    }
+                }
+                let body = if status == 101 {
+                    empty()
+                } else {
+                    incoming.map_err(|e| Box::new(e) as BoxError).boxed()
+                };
+                let mut out = Response::new(body);
+                *out.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                *out.headers_mut() = out_headers;
+
+                if let (Some(sticky_conf), Some(idx), false) = (sticky, node_idx, sticky_hit) {
+                    if let Some(up) = upstream {
+                        if let Some(token) = up.token(idx) {
+                            let mut cookie = format!("{}={token}", sticky_conf.cookie);
+                            if let Some(path) = &sticky_conf.path {
+                                cookie.push_str("; Path=");
+                                cookie.push_str(path);
+                            }
+                            if sticky_conf.httponly {
+                                cookie.push_str("; HttpOnly");
+                            }
+                            if sticky_conf.secure {
+                                cookie.push_str("; Secure");
+                            }
+                            if let Some(same) = &sticky_conf.samesite {
+                                cookie.push_str("; SameSite=");
+                                cookie.push_str(same);
+                            }
+                            if let Ok(v) = HeaderValue::from_str(&cookie) {
+                                out.headers_mut().append(SET_COOKIE, v);
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
+            Err(e) => {
+                let timeout = matches!(e, SendError::Timeout);
+                if let Some(idx) = node_idx {
+                    if let Some(up) = upstream {
+                        up.report_failure(idx);
+                    }
+                }
+                let msg = match &e {
+                    SendError::Timeout => "upstream timed out".to_string(),
+                    SendError::Other(m) => m.clone(),
+                };
+                record_upstream(req, addr, 0, started.elapsed().as_secs_f64());
+                last_err = Some(e);
+                if attempt + 1 < max_tries
+                    && should_retry(&retry_conf, 0, timeout, true)
+                    && !had_body
+                {
+                    continue;
+                }
+                let status = if timeout { 504 } else { 502 };
+                rt.error_log
+                    .warn(&format!("upstream {addr} failed: {msg} (status {status})"));
+                return error_page_body(status);
+            }
+        }
+    }
+
+    if let Some(status) = last_status {
+        if status > 0 {
+            return error_page_body(status);
+        }
+    }
+    if let Some(e) = last_err {
+        rt.error_log.warn(&format!(
+            "no live upstream for `{}`: {}",
+            pass.host,
+            match e {
+                SendError::Timeout => "timeout".to_string(),
+                SendError::Other(m) => m,
+            }
+        ));
+    }
+    error_page_body(502)
+}
+
+fn record_upstream(req: &mut ReqState, addr: SocketAddr, status: u16, elapsed: f64) {
+    if !req.upstream_addr.is_empty() {
+        req.upstream_addr.push_str(", ");
+        req.upstream_status.push_str(", ");
+        req.upstream_response_time.push_str(", ");
+    }
+    req.upstream_addr.push_str(&addr.to_string());
+    req.upstream_status.push_str(&status.to_string());
+    req.upstream_response_time
+        .push_str(&format!("{elapsed:.3}"));
+    req.upstream_connect_time.push_str(&format!("{elapsed:.3}"));
+}
+
+/// `$upstream_*` bytes helper (unused placeholder for future buffering support).
+pub fn body_bytes(_b: &Bytes) -> usize {
+    _b.len()
+}
