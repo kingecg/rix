@@ -91,12 +91,52 @@ pub fn static_slot(ck: CertifiedKey) -> CertSlot {
     Arc::new(ArcSwapOption::from(Some(Arc::new(ck))))
 }
 
+/// Protocol versions are negotiated per listener, before SNI-based certificate
+/// selection, so a shared listener uses its default server's `ssl_protocols`.
+fn select_protocols(candidates: &[Arc<ServerRuntime>]) -> Vec<String> {
+    candidates
+        .iter()
+        .find(|s| s.conf.listens.iter().any(|l| l.default_server))
+        .or_else(|| candidates.first())
+        .map(|s| s.conf.ssl_protocols.clone())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| vec!["TLSv1.2".to_string(), "TLSv1.3".to_string()])
+}
+
+fn to_versions(names: &[String]) -> anyhow::Result<Vec<&'static rustls::SupportedProtocolVersion>> {
+    let mut out = Vec::new();
+    for n in names {
+        match n.as_str() {
+            "TLSv1.2" => out.push(&rustls::version::TLS12),
+            "TLSv1.3" => out.push(&rustls::version::TLS13),
+            // Accepted for nginx compatibility; rustls has no legacy protocols.
+            "TLSv1" | "TLSv1.1" => {}
+            other => anyhow::bail!("unsupported ssl_protocols value `{other}`"),
+        }
+    }
+    if out.is_empty() {
+        anyhow::bail!(
+            "ssl_protocols leaves no usable TLS version (rustls supports TLSv1.2 and TLSv1.3)"
+        );
+    }
+    Ok(out)
+}
+
 /// Build a rustls `ServerConfig` for a listener, resolving certificates by SNI.
 #[allow(deprecated)]
 pub fn build_server_config(
     candidates: &[Arc<ServerRuntime>],
     alpn: &[&[u8]],
 ) -> anyhow::Result<Arc<ServerConfig>> {
+    let protocols = select_protocols(candidates);
+    if candidates
+        .iter()
+        .any(|s| s.conf.listens.iter().any(|l| l.quic))
+        && !protocols.iter().any(|p| p == "TLSv1.3")
+    {
+        anyhow::bail!("quic listener requires TLSv1.3 in ssl_protocols");
+    }
+    let versions = to_versions(&protocols)?;
     let mut entries = Vec::new();
     let mut default: Option<CertSlot> = None;
     let mut default_is_explicit = false;
@@ -142,7 +182,7 @@ pub fn build_server_config(
     let resolver = Arc::new(SniResolver { entries, default });
     let mut cfg =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(&versions)?
             .with_no_client_auth()
             .with_cert_resolver(resolver);
     cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();

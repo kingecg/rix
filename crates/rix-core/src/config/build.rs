@@ -364,7 +364,13 @@ impl<'a> Builder<'a> {
         // Pass 2: http-level scope defaults.
         self.upstreams = upstreams.clone();
         let mut scope = ScopeConf::default();
+        let mut http_ssl_protocols: Vec<String> = Vec::new();
         for d in dirs {
+            if d.name == "ssl_protocols" {
+                validate_ssl_protocols(d)?;
+                http_ssl_protocols = d.args.clone();
+                continue;
+            }
             if matches!(
                 d.name.as_str(),
                 "upstream"
@@ -411,7 +417,7 @@ impl<'a> Builder<'a> {
                 if d.block.is_none() {
                     return Err(d.err("server requires a block"));
                 }
-                let srv = self.build_server(d, servers.len(), &scope)?;
+                let srv = self.build_server(d, servers.len(), &scope, &http_ssl_protocols)?;
                 servers.push(Arc::new(srv));
             }
         }
@@ -499,11 +505,13 @@ impl<'a> Builder<'a> {
         d: &Directive,
         id: usize,
         http_scope: &ScopeConf,
+        http_protocols: &[String],
     ) -> Result<ServerConf, ConfigError> {
         let block = d.block.as_ref().unwrap();
         let mut listens = Vec::new();
         let mut names = Vec::new();
         let mut ssl: Option<SslConf> = None;
+        let mut protocols: Vec<String> = Vec::new();
         let mut raw = ScopeConf::default();
         let mut raw_locations: Vec<&Directive> = Vec::new();
         let known: Vec<String> = self.plugin_directives.to_vec();
@@ -520,28 +528,16 @@ impl<'a> Builder<'a> {
                 }
                 "location" => raw_locations.push(item),
                 "ssl_certificate" => {
-                    let conf = ssl.get_or_insert_with(|| SslConf {
-                        cert: PathBuf::new(),
-                        key: PathBuf::new(),
-                        protocols: vec!["TLSv1.2".into(), "TLSv1.3".into()],
-                    });
+                    let conf = ssl.get_or_insert_with(SslConf::default);
                     conf.cert = self.resolve(item.arg(0).unwrap_or(""));
                 }
                 "ssl_certificate_key" => {
-                    let conf = ssl.get_or_insert_with(|| SslConf {
-                        cert: PathBuf::new(),
-                        key: PathBuf::new(),
-                        protocols: vec!["TLSv1.2".into(), "TLSv1.3".into()],
-                    });
+                    let conf = ssl.get_or_insert_with(SslConf::default);
                     conf.key = self.resolve(item.arg(0).unwrap_or(""));
                 }
                 "ssl_protocols" => {
-                    let conf = ssl.get_or_insert_with(|| SslConf {
-                        cert: PathBuf::new(),
-                        key: PathBuf::new(),
-                        protocols: Vec::new(),
-                    });
-                    conf.protocols = item.args.clone();
+                    validate_ssl_protocols(item)?;
+                    protocols = item.args.clone();
                 }
                 _ => {
                     let handled = self.parse_scope_directive(item, &mut raw, Ctx::Server)?;
@@ -615,11 +611,20 @@ impl<'a> Builder<'a> {
             })
             .unwrap_or_else(|| format!("server#{id}"));
 
+        if protocols.is_empty() {
+            protocols = if http_protocols.is_empty() {
+                vec!["TLSv1.2".to_string(), "TLSv1.3".to_string()]
+            } else {
+                http_protocols.to_vec()
+            };
+        }
+
         Ok(ServerConf {
             id,
             listens,
             names,
             ssl,
+            ssl_protocols: protocols,
             scope: effective,
             locations,
             plugin_directives,
@@ -1692,6 +1697,22 @@ fn parse_map(d: &Directive) -> Result<MapConf, ConfigError> {
     Ok(conf)
 }
 
+/// Accept the protocol names nginx knows; TLSv1/TLSv1.1 are validated here but
+/// dropped later because rustls does not implement them.
+fn validate_ssl_protocols(d: &Directive) -> Result<(), ConfigError> {
+    if d.args.is_empty() {
+        return Err(d.err("ssl_protocols requires at least one protocol"));
+    }
+    for a in &d.args {
+        if !matches!(a.as_str(), "TLSv1" | "TLSv1.1" | "TLSv1.2" | "TLSv1.3") {
+            return Err(d.err(format!(
+                "invalid ssl_protocols value `{a}` (expected TLSv1, TLSv1.1, TLSv1.2 or TLSv1.3)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_if(builder: &Builder<'_>, d: &Directive, in_location: bool) -> Result<IfConf, ConfigError> {
     let joined = d.args.join(" ");
     let inner = joined
@@ -1931,6 +1952,64 @@ mod tests {
             err.to_string().contains("only allowed in `if` inside location"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn ssl_protocols_http_inheritance_and_override() {
+        let c = build(
+            r#"http {
+                ssl_protocols TLSv1.3;
+                server {
+                    listen 443 ssl;
+                    ssl_certificate /tmp/c.pem;
+                    ssl_certificate_key /tmp/k.pem;
+                }
+                server {
+                    listen 8443 ssl;
+                    ssl_certificate /tmp/c.pem;
+                    ssl_certificate_key /tmp/k.pem;
+                    ssl_protocols TLSv1.2 TLSv1.3;
+                }
+            }"#,
+        );
+        let http = c.http.unwrap();
+        assert_eq!(http.servers[0].ssl_protocols, vec!["TLSv1.3"]);
+        assert_eq!(http.servers[1].ssl_protocols, vec!["TLSv1.2", "TLSv1.3"]);
+    }
+
+    #[test]
+    fn ssl_protocols_defaults_and_validation() {
+        let c = build(
+            r#"http { server {
+                listen 443 ssl;
+                ssl_certificate /tmp/c.pem;
+                ssl_certificate_key /tmp/k.pem;
+            } }"#,
+        );
+        let http = c.http.unwrap();
+        assert_eq!(http.servers[0].ssl_protocols, vec!["TLSv1.2", "TLSv1.3"]);
+
+        let err = try_build(
+            r#"http {
+                ssl_protocols TLSv1.4;
+                server { listen 8080; }
+            }"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid ssl_protocols"), "{err}");
+    }
+
+    #[test]
+    fn ssl_protocols_alone_does_not_enable_tls() {
+        let c = build(
+            r#"http { server {
+                listen 8080;
+                ssl_protocols TLSv1.3;
+            } }"#,
+        );
+        let http = c.http.unwrap();
+        assert!(!http.servers[0].listens[0].ssl);
+        assert!(http.servers[0].ssl.is_none());
     }
 
     #[test]

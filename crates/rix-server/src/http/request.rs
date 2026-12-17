@@ -333,6 +333,7 @@ mod tests {
             listens: vec![],
             names: vec![ServerName::Exact("example.com".into())],
             ssl: None,
+            ssl_protocols: vec![],
             scope: ScopeConf::default(),
             locations: vec![],
             plugin_directives: vec![],

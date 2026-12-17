@@ -117,6 +117,77 @@ fn http2_over_tls() {
     });
 }
 
+#[allow(deprecated)]
+fn client_config_versions(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(root_store())
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+async fn negotiated_version(
+    port: u16,
+    config: rustls::ClientConfig,
+) -> Result<rustls::ProtocolVersion, String> {
+    let connector = TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let dns = ServerName::try_from("localhost").unwrap();
+    let tls = connector.connect(dns, tcp).await.map_err(|e| e.to_string())?;
+    tls.get_ref()
+        .1
+        .protocol_version()
+        .ok_or_else(|| "no negotiated version".to_string())
+}
+
+#[test]
+fn ssl_protocols_limits_tls_versions() {
+    let port = free_port();
+    // http-level ssl_protocols is inherited by the server.
+    let conf = tls_config(port, false).replace(
+        "    default_type text/plain;",
+        "    default_type text/plain;\n    ssl_protocols TLSv1.3;",
+    );
+    assert!(conf.contains("ssl_protocols TLSv1.3;"));
+    let files = [("certs/server.crt", CERT), ("certs/server.key", KEY)];
+    let _srv = Server::start(&files, &conf, port);
+
+    let default_port = free_port();
+    let _default_srv = start(default_port, false);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let v = negotiated_version(port, client_config_versions(&[&rustls::version::TLS13]))
+            .await
+            .expect("TLS 1.3 must be accepted");
+        assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
+
+        let err = negotiated_version(port, client_config_versions(&[&rustls::version::TLS12]))
+            .await
+            .expect_err("TLS 1.2 must be refused when only TLSv1.3 is configured");
+        assert!(!err.is_empty());
+
+        // Without ssl_protocols the default still allows TLS 1.2.
+        let v = negotiated_version(
+            default_port,
+            client_config_versions(&[&rustls::version::TLS12]),
+        )
+        .await
+        .expect("TLS 1.2 must stay enabled by default");
+        assert_eq!(v, rustls::ProtocolVersion::TLSv1_2);
+    });
+}
+
 #[test]
 fn http3_over_quic() {
     let port = free_port();

@@ -240,6 +240,7 @@ mod tests {
                 udp: false,
                 proxy_protocol: false,
             }],
+            ssl_protocols: vec![],
             names,
             ssl: None,
             scope: ScopeConf::default(),

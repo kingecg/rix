@@ -190,6 +190,8 @@ pub struct ScopeConf {
 
 连接层职责：peer/local 地址、连接 id、请求计数、TLS SNI、超时、Upgrade 句柄注入。之后统一封装：
 
+**TLS 版本**：`ssl_protocols` 可写在 http 或 server 上下文，server 覆盖 http，缺省 `TLSv1.2 TLSv1.3`。解析结果存于 `ServerConf.ssl_protocols`（独立于 `SslConf`，因此 `autossl` 这类无静态证书的 server 也生效），`tls::build_server_config` 据此调用 rustls 的 `with_protocol_versions`。协议版本在 SNI 选证书之前协商，所以同一监听端口上的多个 server 共用 default server 的配置；`TLSv1`/`TLSv1.1` 按 nginx 语法接受但被 rustls 忽略，全部排除后无可用版本则启动报错；含 `quic` 监听时必须保留 `TLSv1.3`。只写 `ssl_protocols` 不会把明文 server 变成 TLS server。
+
 ```rust
 pub struct ServerReq {
     pub state: ReqState,             // method/uri/headers/peer/scheme/…

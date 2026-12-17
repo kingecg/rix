@@ -146,6 +146,22 @@ curl -k --http2 -I https://localhost:8443/
 curl -k --http3 -I https://localhost:8443/   # 需要支持 HTTP/3 的 curl
 ```
 
+`ssl_protocols` 可写在 `http`（作为各 server 的默认值）或 `server`（覆盖 http 值）：
+
+```nginx
+http {
+    ssl_protocols TLSv1.2 TLSv1.3;    # 默认值，不写时就是这两个
+    server {
+        listen 443 ssl;
+        ssl_protocols TLSv1.3;         # 该 server 只允许 TLS 1.3
+        ssl_certificate certs/server.crt;
+        ssl_certificate_key certs/server.key;
+    }
+}
+```
+
+注意：`TLSv1`/`TLSv1.1` 按 nginx 语法接受但会被忽略（rustls 不支持）；同一监听端口上的多个 server 共用 default server 的协议版本；含 `quic` 监听时必须保留 `TLSv1.3`。
+
 ### 四层代理
 
 ```bash

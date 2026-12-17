@@ -536,11 +536,10 @@ pub enum ServerName {
     Regex(Regex),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SslConf {
     pub cert: PathBuf,
     pub key: PathBuf,
-    pub protocols: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -568,6 +567,10 @@ pub struct ServerConf {
     pub listens: Vec<ListenConf>,
     pub names: Vec<ServerName>,
     pub ssl: Option<SslConf>,
+    /// Effective `ssl_protocols` (server value, else http value, else
+    /// TLSv1.2 + TLSv1.3). Kept outside `SslConf` so it also applies to
+    /// servers whose certificate comes from a plugin.
+    pub ssl_protocols: Vec<String>,
     pub scope: ScopeConf,
     pub locations: Vec<LocationConf>,
     /// Directives handled by plugins (`autossl`, ...), dispatched at runtime.
