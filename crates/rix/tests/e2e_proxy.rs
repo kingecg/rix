@@ -257,6 +257,60 @@ http {{
 }
 
 #[test]
+fn set_assigns_variables_used_by_proxy_pass() {
+    let b1 = backend("b1");
+    let b2 = backend("b2");
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+
+        location /default/ {{
+            set $backend http://127.0.0.1:{b1};
+            if ($http_x_route = special) {{
+                set $backend http://127.0.0.1:{b2};
+            }}
+            proxy_pass $backend;
+        }}
+
+        # A later assignment wins, even over one made inside `if`.
+        location /order/ {{
+            if ($http_x_route = special) {{
+                set $backend http://127.0.0.1:{b2};
+            }}
+            set $backend http://127.0.0.1:{b1};
+            proxy_pass $backend;
+        }}
+    }}
+}}
+"#,
+        b1 = b1.port,
+        b2 = b2.port
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    let r = get(port, "/default/api");
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.header("x-backend"), Some("b1"));
+
+    let r = get_with(port, "/default/api", &[("X-Route", "special")]);
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.header("x-backend"), Some("b2"));
+
+    for headers in [&[][..], &[("X-Route", "special")][..]] {
+        let r = get_with(port, "/order/api", headers);
+        assert_eq!(r.status, 200, "body: {}", r.text());
+        assert_eq!(r.header("x-backend"), Some("b1"), "declaration order wins");
+    }
+}
+
+#[test]
 fn websocket_upgrade_is_tunnelled() {
     let b1 = backend("b1");
     let port = free_port();

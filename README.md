@@ -501,7 +501,7 @@ cargo test -p rix --test e2e_tls
 
 - 监听地址变更需要重启；热重载覆盖 server/location/upstream/日志/限流等运行时配置。
 - 不支持 `fastcgi`、`uwsgi`、`proxy_cache`、动态 upstream API。
-- `if` 仅支持受限形式，用于防盗链等常见场景；块内允许 `return`/`rewrite`/`add_header`，location 内还允许 `proxy_pass`（命中时覆盖代理目标，不能带 URI 部分）。
+- `if` 仅支持受限形式，用于防盗链等常见场景；块内允许 `return`/`rewrite`/`add_header`/`set`，location 内还允许 `proxy_pass`（命中时覆盖代理目标，不能带 URI 部分）。
 - HTTP/3 请求体在内存中聚合，受 `client_max_body_size` 限制。
 - 限流为进程内计数，未实现跨 worker 共享内存 zone。
 - 插件 ABI 为同步调用，插件内不应执行阻塞 IO。

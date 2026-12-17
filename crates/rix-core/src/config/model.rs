@@ -401,6 +401,9 @@ pub enum IfAction {
     /// `proxy_pass` inside `if in location`; overrides the location's target
     /// when the condition holds.
     ProxyPass(Arc<ProxyPass>),
+    /// `set $var value;` — also how a scope-level `set` is represented, so
+    /// assignments and `if` blocks run in declaration order.
+    Set { name: String, value: String },
 }
 
 #[derive(Debug, Clone)]

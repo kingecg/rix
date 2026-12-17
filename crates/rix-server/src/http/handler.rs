@@ -372,6 +372,10 @@ fn apply_ifs(req: &mut ReqState, scope: &ScopeConf) -> Option<Response<RixBody>>
                 IfAction::Return(r) => return Some(build_return(r, req)),
                 IfAction::AddHeader(h) => req.if_headers.push(h.clone()),
                 IfAction::ProxyPass(p) => req.if_proxy_pass = Some(Arc::clone(p)),
+                IfAction::Set { name, value } => {
+                    let v = expand(value, &*req);
+                    req.map_values.insert(name.clone(), v);
+                }
                 IfAction::Rewrite(rw) => {
                     if let Some(resp) = apply_one_rewrite(req, rw) {
                         return Some(resp);

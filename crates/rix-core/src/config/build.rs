@@ -898,6 +898,22 @@ impl<'a> Builder<'a> {
                 }
                 scope.internal = true;
             }
+            "set" => {
+                if ctx == Ctx::Http {
+                    return Err(d.err("`set` is only allowed in server/location/if"));
+                }
+                // A scope-level `set` becomes an always-true entry in the same
+                // list as `if`, so assignments and conditionals keep their
+                // declaration order (set a default, override it inside `if`).
+                scope.ifs.push(IfConf {
+                    cond: IfCond {
+                        left: "1".to_string(),
+                        op: IfOp::Truthy,
+                        right: None,
+                    },
+                    actions: vec![parse_set_action(d)?],
+                });
+            }
             "if" => {
                 if ctx == Ctx::Http {
                     return Err(d.err("`if` is only allowed in server/location"));
@@ -1739,6 +1755,21 @@ fn validate_ssl_protocols(d: &Directive) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// `set $var value;` — the name is stored without `$`, like map destinations.
+fn parse_set_action(d: &Directive) -> Result<IfAction, ConfigError> {
+    if d.args.len() != 2 {
+        return Err(d.err("set requires a variable name and a value"));
+    }
+    let name = &d.args[0];
+    if !name.starts_with('$') {
+        return Err(d.err("set variable name must start with `$`"));
+    }
+    Ok(IfAction::Set {
+        name: normalize_var_name(name).to_string(),
+        value: d.args[1].clone(),
+    })
+}
+
 fn parse_if(builder: &Builder<'_>, d: &Directive, in_location: bool) -> Result<IfConf, ConfigError> {
     let joined = d.args.join(" ");
     let inner = joined
@@ -1818,9 +1849,10 @@ fn parse_if(builder: &Builder<'_>, d: &Directive, in_location: bool) -> Result<I
                 }
                 actions.push(IfAction::ProxyPass(std::sync::Arc::new(pass)));
             }
+            "set" => actions.push(parse_set_action(item)?),
             other => {
                 return Err(item.err(format!(
-                    "`{other}` inside `if` is not supported (only return/rewrite/add_header/proxy_pass)"
+                    "`{other}` inside `if` is not supported (only return/rewrite/add_header/proxy_pass/set)"
                 )))
             }
         }
@@ -1978,6 +2010,55 @@ mod tests {
             err.to_string().contains("only allowed in `if` inside location"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn set_is_parsed_in_scope_and_if() {
+        let c = build(
+            r#"http { server {
+                listen 8080;
+                set $backend http://127.0.0.1:9001;
+                location / {
+                    if ($http_x = special) { set $backend http://127.0.0.1:9002; }
+                    proxy_pass $backend;
+                }
+            } }"#,
+        );
+        let http = c.http.unwrap();
+        let srv = &http.servers[0];
+        assert_eq!(srv.scope.ifs.len(), 1, "scope-level set joins the if list");
+        match &srv.scope.ifs[0].actions[0] {
+            IfAction::Set { name, value } => {
+                assert_eq!(name, "backend");
+                assert_eq!(value, "http://127.0.0.1:9001");
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+        assert!(matches!(
+            srv.locations[0].scope.ifs[0].actions[0],
+            IfAction::Set { .. }
+        ));
+    }
+
+    #[test]
+    fn set_validates_arguments() {
+        let err = try_build(
+            r#"http { server {
+                listen 8080;
+                location / { set backend http://127.0.0.1:9001; }
+            } }"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must start with `$`"), "{err}");
+
+        let err = try_build(
+            r#"http { server {
+                listen 8080;
+                location / { set $backend; }
+            } }"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requires a variable name and a value"), "{err}");
     }
 
     #[test]

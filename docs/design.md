@@ -242,6 +242,7 @@ pub struct UpstreamGroup {
 - **URI 改写**：`proxy_pass` 带 URI → 用 URI 前缀替换 location 前缀（保留剩余 path 与 query）；不带 URI → 原样透传。
 - **变量目标**：`proxy_pass` 含变量时保留为模板（`ProxyPass::dynamic`），每个请求先展开再解析：主机名命中 upstream 组则走负载均衡，否则经系统 DNS 解析；展开得到的 URI 作为最终请求 URI（不再做 location 前缀替换，也不自动追加 query），目标为空或解析失败返回 502。stream 的 `proxy_pass` 没有请求变量，仍拒绝变量。
 - **map 变量**：`MapConf::dest` 在解析期规范化为不带 `$` 的名字；`apply_maps` 把结果写入 `ReqState::map_values`，`var_get` 对未识别变量回查该表，因此 `$backend` 这类自定义变量可用于 `proxy_pass`、`proxy_set_header`、`return` 等所有模板位置。
+- **`set` 与顺序语义**：`set $var value;` 解析为 `IfAction::Set`，作用域级 `set` 包装成恒真的 `IfConf` 与 `if` 块进入同一列表，因此赋值与条件块严格按声明顺序执行——先 `set $backend 默认`，再在 `if` 里覆盖，或反过来由后写的赋值取胜。运行时把展开后的值写入 `map_values`，与 map 变量共用查找路径。
 - **头处理**：过滤 hop-by-hop；应用 `proxy_set_header`（空值 = 删除）；未显式设置时注入 `Host: $proxy_host`；
 - **连接复用**：`hyper_util::client::legacy::Client` + 自定义 `Connect`（TCP / TLS），连接池按 authority 复用；
 - **超时**：`tokio::time::timeout` 分别包裹 connect（由 connector 内部）与整体请求；
@@ -267,7 +268,7 @@ pub struct UpstreamGroup {
 | 请求体限制 | `Content-Length` 早判 + 流式包装器兜底（chunked） |
 | 路径安全 | 百分号解码 + 路径规范化，越界 404/403 |
 
-> 说明：`if` 仅支持 `if ($var) { return ...; }` 与 `if ($var = value) { ... }` 的受限形式，用于防盗链等常见场景，避免引入完整 rewrite 脚本引擎。块内允许 `return`/`rewrite`/`add_header`，以及 location 内的 `proxy_pass`（与 nginx 的 `if in location` 一致：命中时覆盖本 location 的代理目标，不允许带 URI 部分；server 级 `if` 不允许 `proxy_pass`）。
+> 说明：`if` 仅支持 `if ($var) { return ...; }` 与 `if ($var = value) { ... }` 的受限形式，用于防盗链等常见场景，避免引入完整 rewrite 脚本引擎。块内允许 `return`/`rewrite`/`add_header`/`set`，以及 location 内的 `proxy_pass`（与 nginx 的 `if in location` 一致：命中时覆盖本 location 的代理目标，不允许带 URI 部分；server 级 `if` 不允许 `proxy_pass`）。
 
 ## 6. 日志子系统
 
