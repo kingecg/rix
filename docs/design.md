@@ -263,7 +263,7 @@ pub struct UpstreamGroup {
 | 请求体限制 | `Content-Length` 早判 + 流式包装器兜底（chunked） |
 | 路径安全 | 百分号解码 + 路径规范化，越界 404/403 |
 
-> 说明：`if` 仅支持 `if ($var) { return ...; }` 与 `if ($var = value) { ... }` 的受限形式，用于防盗链等常见场景，避免引入完整 rewrite 脚本引擎。
+> 说明：`if` 仅支持 `if ($var) { return ...; }` 与 `if ($var = value) { ... }` 的受限形式，用于防盗链等常见场景，避免引入完整 rewrite 脚本引擎。块内允许 `return`/`rewrite`/`add_header`，以及 location 内的 `proxy_pass`（与 nginx 的 `if in location` 一致：命中时覆盖本 location 的代理目标，不允许带 URI 部分；server 级 `if` 不允许 `proxy_pass`）。
 
 ## 6. 日志子系统
 

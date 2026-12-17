@@ -141,6 +141,9 @@ async fn serve(
             logger = loc.access_log.clone();
         }
         let scope = m.scope;
+        // An internal redirect re-matches the location, so a proxy target
+        // chosen by a previous location's `if` must not leak into this one.
+        req.if_proxy_pass = None;
 
         // Request body size is rejected before any rewrite/handler phase runs,
         // mirroring nginx's request-header processing.
@@ -259,7 +262,11 @@ async fn serve(
         }
 
         // --------------------------------------------------------- content
-        let mut resp = if let Some(pass) = scope.proxy.pass.clone() {
+        let pass = req
+            .if_proxy_pass
+            .clone()
+            .or_else(|| scope.proxy.pass.clone());
+        let mut resp = if let Some(pass) = pass {
             proxy::proxy(
                 rt,
                 req,
@@ -364,6 +371,7 @@ fn apply_ifs(req: &mut ReqState, scope: &ScopeConf) -> Option<Response<RixBody>>
             match action {
                 IfAction::Return(r) => return Some(build_return(r, req)),
                 IfAction::AddHeader(h) => req.if_headers.push(h.clone()),
+                IfAction::ProxyPass(p) => req.if_proxy_pass = Some(Arc::clone(p)),
                 IfAction::Rewrite(rw) => {
                     if let Some(resp) = apply_one_rewrite(req, rw) {
                         return Some(resp);

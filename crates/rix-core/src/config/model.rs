@@ -394,6 +394,9 @@ pub enum IfAction {
     Return(ReturnConf),
     Rewrite(RewriteConf),
     AddHeader(HeaderOp),
+    /// `proxy_pass` inside `if in location`; overrides the location's target
+    /// when the condition holds.
+    ProxyPass(Arc<ProxyPass>),
 }
 
 #[derive(Debug, Clone)]

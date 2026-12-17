@@ -41,6 +41,9 @@ pub struct ReqState {
     pub invalid_referer: bool,
     pub remote_user: String,
     pub if_headers: Vec<HeaderOp>,
+    /// Set by `proxy_pass` inside a matching `if` block; takes precedence over
+    /// the location's own `proxy_pass`.
+    pub if_proxy_pass: Option<Arc<rix_core::config::ProxyPass>>,
     pub short: Option<ShortResponse>,
     pub request_id: String,
     pub conn_id: u64,
@@ -94,6 +97,7 @@ impl ReqState {
             invalid_referer: false,
             remote_user: String::new(),
             if_headers: Vec::new(),
+            if_proxy_pass: None,
             short: None,
             request_id,
             conn_id,

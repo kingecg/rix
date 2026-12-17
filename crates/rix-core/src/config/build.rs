@@ -897,7 +897,7 @@ impl<'a> Builder<'a> {
                 if ctx == Ctx::Http {
                     return Err(d.err("`if` is only allowed in server/location"));
                 }
-                scope.ifs.push(parse_if(d)?);
+                scope.ifs.push(parse_if(self, d, ctx == Ctx::Location)?);
             }
             other => {
                 if IGNORED.contains(&other) {
@@ -1692,7 +1692,7 @@ fn parse_map(d: &Directive) -> Result<MapConf, ConfigError> {
     Ok(conf)
 }
 
-fn parse_if(d: &Directive) -> Result<IfConf, ConfigError> {
+fn parse_if(builder: &Builder<'_>, d: &Directive, in_location: bool) -> Result<IfConf, ConfigError> {
     let joined = d.args.join(" ");
     let inner = joined
         .trim()
@@ -1759,9 +1759,21 @@ fn parse_if(d: &Directive) -> Result<IfConf, ConfigError> {
                     always,
                 }));
             }
+            "proxy_pass" => {
+                // nginx allows proxy_pass in `if in location`, but rejects a
+                // URI part there because the replacement prefix is ambiguous.
+                if !in_location {
+                    return Err(item.err("`proxy_pass` is only allowed in `if` inside location"));
+                }
+                let pass = builder.parse_proxy_pass(item)?;
+                if pass.uri.is_some() {
+                    return Err(item.err("proxy_pass cannot have URI part inside `if`"));
+                }
+                actions.push(IfAction::ProxyPass(std::sync::Arc::new(pass)));
+            }
             other => {
                 return Err(item.err(format!(
-                    "`{other}` inside `if` is not supported (only return/rewrite/add_header)"
+                    "`{other}` inside `if` is not supported (only return/rewrite/add_header/proxy_pass)"
                 )))
             }
         }
@@ -1809,6 +1821,11 @@ mod tests {
     fn build(src: &str) -> Config {
         let dirs = parser::parse_source(src, "t.conf").unwrap();
         build_config(dirs, Path::new("/tmp/rix"), Path::new("t.conf")).unwrap()
+    }
+
+    fn try_build(src: &str) -> Result<Config, ConfigError> {
+        let dirs = parser::parse_source(src, "t.conf").unwrap();
+        build_config(dirs, Path::new("/tmp/rix"), Path::new("t.conf"))
     }
 
     #[test]
@@ -1862,6 +1879,58 @@ mod tests {
         let pass = loc.scope.proxy.pass.as_ref().unwrap();
         assert_eq!(pass.uri.as_deref(), Some("/v1/"));
         assert_eq!(loc.scope.proxy.read_timeout, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn proxy_pass_inside_if_in_location() {
+        let c = build(
+            r#"http { server {
+                listen 8080;
+                location / {
+                    if ($http_x_route = special) {
+                        proxy_pass http://127.0.0.1:9001;
+                    }
+                    proxy_pass http://127.0.0.1:9002;
+                }
+            } }"#,
+        );
+        let http = c.http.unwrap();
+        let loc = &http.servers[0].locations[0];
+        match &loc.scope.ifs[0].actions[0] {
+            IfAction::ProxyPass(p) => {
+                assert_eq!(p.port, 9001);
+                assert_eq!(p.uri, None, "if proxy_pass keeps the original URI");
+            }
+            other => panic!("unexpected if action {other:?}"),
+        }
+        assert_eq!(loc.scope.proxy.pass.as_ref().unwrap().port, 9002);
+    }
+
+    #[test]
+    fn proxy_pass_inside_if_rejects_uri_part_and_server_scope() {
+        let err = try_build(
+            r#"http { server {
+                listen 8080;
+                location / {
+                    if ($http_x_route = special) { proxy_pass http://127.0.0.1:9001/v1/; }
+                }
+            } }"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("URI part"), "unexpected: {err}");
+
+        let err = try_build(
+            r#"http { server {
+                listen 8080;
+                if ($http_x_route = special) { proxy_pass http://127.0.0.1:9001; }
+                location / { proxy_pass http://127.0.0.1:9002; }
+            } }"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("only allowed in `if` inside location"),
+            "unexpected: {err}"
+        );
     }
 
     #[test]

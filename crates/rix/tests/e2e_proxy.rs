@@ -114,6 +114,61 @@ fn sticky_cookie_pins_backend() {
 }
 
 #[test]
+fn proxy_pass_inside_if_selects_the_upstream() {
+    let default = backend("default");
+    let special = backend("special");
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+
+        location /route/ {{
+            if ($http_x_route = special) {{
+                proxy_pass http://127.0.0.1:{special};
+            }}
+            proxy_pass http://127.0.0.1:{default};
+        }}
+
+        location /static/ {{
+            root html;
+            index index.html;
+            if ($arg_debug = 1) {{
+                proxy_pass http://127.0.0.1:{special};
+            }}
+        }}
+    }}
+}}
+"#,
+        special = special.port,
+        default = default.port
+    );
+    let _srv = Server::start(&[("html/static/index.html", "static ok\n")], &conf, port);
+
+    let r = get(port, "/route/api");
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.header("x-backend"), Some("default"));
+
+    let r = get_with(port, "/route/api", &[("X-Route", "special")]);
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.header("x-backend"), Some("special"));
+
+    // Without a matching condition the location serves its own content.
+    let r = get(port, "/static/");
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.text(), "static ok\n");
+
+    let r = get(port, "/static/?debug=1");
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.header("x-backend"), Some("special"));
+}
+
+#[test]
 fn websocket_upgrade_is_tunnelled() {
     let b1 = backend("b1");
     let port = free_port();
