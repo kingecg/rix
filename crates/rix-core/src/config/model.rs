@@ -315,6 +315,10 @@ pub struct ProxyPass {
     pub uri: Option<String>,
     pub upstream: Option<String>,
     pub addrs: Vec<SocketAddr>,
+    /// Original `proxy_pass` value when it contains variables. The other
+    /// fields are then only partially filled; the target is expanded and
+    /// resolved per request.
+    pub dynamic: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

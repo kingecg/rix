@@ -168,6 +168,94 @@ http {{
     assert_eq!(r.header("x-backend"), Some("special"));
 }
 
+/// Backend answering with the request line, so tests can assert the exact URI
+/// that a variable proxy_pass produced.
+fn request_line_backend() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind path backend");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let body = format!("{line}\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    port
+}
+
+#[test]
+fn proxy_pass_with_variables() {
+    let b1 = backend("b1");
+    let b2 = backend("b2");
+    let paths = request_line_backend();
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 64; }}
+
+http {{
+    upstream pool {{
+        server 127.0.0.1:{b1};
+        server 127.0.0.1:{b2};
+    }}
+    map $http_x_backend $backend {{
+        default http://127.0.0.1:{b1};
+        special http://pool;
+    }}
+
+    server {{
+        listen 127.0.0.1:{port};
+
+        location /map/ {{
+            proxy_pass $backend;
+        }}
+        location /uri/ {{
+            proxy_pass http://127.0.0.1:{paths}$request_uri;
+        }}
+        location /broken/ {{
+            proxy_pass $http_x_missing;
+        }}
+    }}
+}}
+"#,
+        b1 = b1.port,
+        b2 = b2.port,
+        paths = paths
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    let r = get(port, "/map/api");
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.header("x-backend"), Some("b1"));
+
+    // The expanded host names an upstream group, so it is load balanced.
+    let r = get_with(port, "/map/api", &[("X-Backend", "special")]);
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert!(matches!(r.header("x-backend"), Some("b1") | Some("b2")));
+
+    // The variable URI is used verbatim, including the query string.
+    let r = get(port, "/uri/some/path?x=1");
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.text(), "GET /uri/some/path?x=1 HTTP/1.1\n");
+
+    // An empty expansion leaves no upstream host and yields 502.
+    let r = get(port, "/broken/");
+    assert_eq!(r.status, 502, "body: {}", r.text());
+}
+
 #[test]
 fn websocket_upgrade_is_tunnelled() {
     let b1 = backend("b1");

@@ -240,6 +240,8 @@ pub struct UpstreamGroup {
 - **选点**：粘滞 cookie 优先（校验节点存活）→ 策略选点 → 过滤 `down`/熔断节点；全部不可用返回 502（`no live upstreams`）。
 - **失败记录**：连接错误/超时/5xx 累加 `fails`，达到 `max_fails` 置 `down_until = now + fail_timeout`；到期后半开。
 - **URI 改写**：`proxy_pass` 带 URI → 用 URI 前缀替换 location 前缀（保留剩余 path 与 query）；不带 URI → 原样透传。
+- **变量目标**：`proxy_pass` 含变量时保留为模板（`ProxyPass::dynamic`），每个请求先展开再解析：主机名命中 upstream 组则走负载均衡，否则经系统 DNS 解析；展开得到的 URI 作为最终请求 URI（不再做 location 前缀替换，也不自动追加 query），目标为空或解析失败返回 502。stream 的 `proxy_pass` 没有请求变量，仍拒绝变量。
+- **map 变量**：`MapConf::dest` 在解析期规范化为不带 `$` 的名字；`apply_maps` 把结果写入 `ReqState::map_values`，`var_get` 对未识别变量回查该表，因此 `$backend` 这类自定义变量可用于 `proxy_pass`、`proxy_set_header`、`return` 等所有模板位置。
 - **头处理**：过滤 hop-by-hop；应用 `proxy_set_header`（空值 = 删除）；未显式设置时注入 `Host: $proxy_host`；
 - **连接复用**：`hyper_util::client::legacy::Client` + 自定义 `Connect`（TCP / TLS），连接池按 authority 复用；
 - **超时**：`tokio::time::timeout` 分别包裹 connect（由 connector 内部）与整体请求；

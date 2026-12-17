@@ -257,6 +257,13 @@ http {
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         }
 
+        # proxy_pass 支持变量：每个请求展开后再决定目标与 URI
+        location /dynamic/ {
+            proxy_pass http://127.0.0.1:9101$request_uri;
+            # 也可配合 map 使用完整 URL：proxy_pass $backend;
+            # 展开后命中 upstream 组名则负载均衡，否则按系统 DNS 解析
+        }
+
         location /private/ {
             auth_basic "restricted";
             auth_basic_user_file conf/htpasswd;

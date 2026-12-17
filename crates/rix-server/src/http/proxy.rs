@@ -197,6 +197,80 @@ fn hop_by_hop(name: &str) -> bool {
     )
 }
 
+/// Expand a variable `proxy_pass` template for this request and resolve the
+/// resulting target, either to a named upstream group or through the system
+/// resolver (nginx would use its `resolver` directive here).
+async fn resolve_dynamic(
+    rt: &Arc<HttpRuntime>,
+    req: &ReqState,
+    pass: &ProxyPass,
+) -> Result<ProxyPass, String> {
+    let template = pass.dynamic.as_deref().unwrap_or_default();
+    let url = expand(template, req);
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (s, r),
+        None => ("http", url.as_str()),
+    };
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported proxy_pass scheme `{scheme}`"));
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], Some(rest[i..].to_string())),
+        None => (rest, None),
+    };
+    if authority.is_empty() {
+        return Err(format!("proxy_pass `{url}` has no upstream host"));
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if authority.starts_with('[') {
+        // IPv6 literal: only `]:` introduces a port.
+        match authority.split_once("]:") {
+            Some((h, p)) => {
+                let port = p
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port in proxy_pass `{url}`"))?;
+                (format!("{h}]"), port)
+            }
+            None => (authority.to_string(), default_port),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                let port = p
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port in proxy_pass `{url}`"))?;
+                (h.to_string(), port)
+            }
+            None => (authority.to_string(), default_port),
+        }
+    };
+    if host.is_empty() {
+        return Err(format!("proxy_pass `{url}` has no upstream host"));
+    }
+    let (upstream, addrs): (Option<String>, Vec<SocketAddr>) = if let Some(up) = rt.upstreams.get(&host) {
+        let addrs = up.conf.nodes.iter().map(|n| n.addr).collect();
+        (Some(host.clone()), addrs)
+    } else {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| format!("cannot resolve `{host}`: {e}"))?
+            .collect();
+        (None, addrs)
+    };
+    if addrs.is_empty() {
+        return Err(format!("proxy_pass `{url}` resolved to no address"));
+    }
+    Ok(ProxyPass {
+        scheme: scheme.to_string(),
+        host,
+        port,
+        uri: path,
+        upstream,
+        addrs,
+        dynamic: pass.dynamic.clone(),
+    })
+}
+
 fn upstream_path(
     req: &ReqState,
     pass: &ProxyPass,
@@ -204,6 +278,19 @@ fn upstream_path(
     matcher: &LocationMatcher,
 ) -> String {
     let path = req.uri.path();
+    if pass.dynamic.is_some() {
+        // A variable proxy_pass already carries the final request URI, so no
+        // location-prefix replacement and no implicit query are applied.
+        if let Some(u) = &pass.uri {
+            return u.clone();
+        }
+        let mut out = path.to_string();
+        if let Some(q) = req.uri.query() {
+            out.push('?');
+            out.push_str(q);
+        }
+        return out;
+    }
     let mut out = match (&pass.uri, matcher) {
         (Some(_pu), LocationMatcher::Regex | LocationMatcher::RegexCi) => path.to_string(),
         (Some(pu), _) => {
@@ -267,6 +354,19 @@ pub async fn proxy(
     prefix: &str,
     matcher: &LocationMatcher,
 ) -> Response<RixBody> {
+    let resolved = if pass.dynamic.is_some() {
+        match resolve_dynamic(rt, req, pass).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                rt.error_log
+                    .warn(&format!("dynamic proxy_pass failed: {e} (status 502)"));
+                return error_page_body(502);
+            }
+        }
+    } else {
+        None
+    };
+    let pass: &ProxyPass = resolved.as_ref().unwrap_or_else(|| pass.as_ref());
     let upgrade_requested = req.header_str("upgrade").is_some();
     let had_body = req
         .header_str("content-length")

@@ -802,7 +802,7 @@ impl<'a> Builder<'a> {
             "limit_req" => scope.limit_reqs.push(parse_limit_req(d)?),
             "limit_conn" => scope.limit_conns.push(parse_limit_conn(d)?),
             "proxy_pass" => {
-                let pass = self.parse_proxy_pass(d)?;
+                let pass = self.parse_proxy_pass(d, true)?;
                 scope.proxy.pass = Some(Arc::new(pass));
             }
             "proxy_set_header" => {
@@ -923,13 +923,30 @@ impl<'a> Builder<'a> {
     // -------------------------------------------------------------- upstream
 
     /// Parse and resolve a `proxy_pass` target, linking upstream groups by name.
-    fn parse_proxy_pass(&self, d: &Directive) -> Result<ProxyPass, ConfigError> {
+    /// Values containing variables are kept as a template and expanded per
+    /// request; stream proxying has no request variables, so it rejects them.
+    fn parse_proxy_pass(&self, d: &Directive, allow_variables: bool) -> Result<ProxyPass, ConfigError> {
         let raw = d.arg(0).ok_or_else(|| d.err("proxy_pass requires a URL"))?;
         if raw.starts_with("unix:") {
             return Err(d.err("unix domain upstreams are not supported"));
         }
         if raw.contains('$') {
-            return Err(d.err("variables in proxy_pass are not supported"));
+            if !allow_variables {
+                return Err(d.err("variables in proxy_pass are not supported here"));
+            }
+            // Only the URI part is detected statically (needed for the
+            // if-in-location check); everything else is resolved at runtime.
+            let rest = raw.split_once("://").map(|(_, r)| r).unwrap_or(raw);
+            let uri = rest.find('/').map(|i| rest[i..].to_string());
+            return Ok(ProxyPass {
+                scheme: String::new(),
+                host: String::new(),
+                port: 0,
+                uri,
+                upstream: None,
+                addrs: Vec::new(),
+                dynamic: Some(raw.to_string()),
+            });
         }
         let has_scheme = raw.contains("://");
         let (scheme, rest) = if has_scheme {
@@ -954,6 +971,7 @@ impl<'a> Builder<'a> {
             uri,
             upstream: None,
             addrs: Vec::new(),
+            dynamic: None,
         };
         if let Some(up) = self.upstreams.get(&host) {
             pass.upstream = Some(host);
@@ -1141,7 +1159,7 @@ impl<'a> Builder<'a> {
                     for item in block {
                         match item.name.as_str() {
                             "listen" => listen = Some(parse_listen(item)?),
-                            "proxy_pass" => proxy_pass = Some(self.parse_proxy_pass(item)?),
+                            "proxy_pass" => proxy_pass = Some(self.parse_proxy_pass(item, false)?),
                             "proxy_timeout" => {
                                 timeout = parse_duration(item.arg(0).unwrap_or("10m"))
                                     .map_err(|e| item.err(e))?
@@ -1665,6 +1683,14 @@ fn parse_sticky(d: &Directive) -> Result<StickyConf, ConfigError> {
     Ok(conf)
 }
 
+/// `$name` / `${name}` → `name`, matching how `var_get` looks variables up.
+fn normalize_var_name(s: &str) -> &str {
+    let s = s.strip_prefix('$').unwrap_or(s);
+    s.strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .unwrap_or(s)
+}
+
 fn parse_map(d: &Directive) -> Result<MapConf, ConfigError> {
     let source = d
         .arg(0)
@@ -1673,7 +1699,7 @@ fn parse_map(d: &Directive) -> Result<MapConf, ConfigError> {
     if d.arg(1).is_none() {
         return Err(d.err("map requires a destination variable"));
     }
-    let dest = d.arg(1).unwrap_or("map_result").to_string();
+    let dest = normalize_var_name(d.arg(1).unwrap_or("map_result")).to_string();
     let mut conf = MapConf {
         source,
         dest,
@@ -1786,7 +1812,7 @@ fn parse_if(builder: &Builder<'_>, d: &Directive, in_location: bool) -> Result<I
                 if !in_location {
                     return Err(item.err("`proxy_pass` is only allowed in `if` inside location"));
                 }
-                let pass = builder.parse_proxy_pass(item)?;
+                let pass = builder.parse_proxy_pass(item, true)?;
                 if pass.uri.is_some() {
                     return Err(item.err("proxy_pass cannot have URI part inside `if`"));
                 }
@@ -1952,6 +1978,50 @@ mod tests {
             err.to_string().contains("only allowed in `if` inside location"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn map_destination_is_normalized() {
+        let c = build(
+            r#"http {
+                map $http_x $backend { default a; }
+                map $http_y $other { default b; }
+                server { listen 8080; }
+            }"#,
+        );
+        let http = c.http.unwrap();
+        assert_eq!(http.maps[0].dest, "backend");
+        assert_eq!(http.maps[1].dest, "other");
+        assert_eq!(normalize_var_name("${braced}"), "braced");
+    }
+
+    #[test]
+    fn proxy_pass_with_variables_is_kept_as_template() {
+        let c = build(
+            r#"http { server {
+                listen 8080;
+                location / { proxy_pass $backend; }
+                location /full { proxy_pass http://$host$request_uri; }
+            } }"#,
+        );
+        let http = c.http.unwrap();
+        let locs = &http.servers[0].locations;
+        assert_eq!(locs[0].scope.proxy.pass.as_ref().unwrap().dynamic.as_deref(), Some("$backend"));
+        let full = locs[1].scope.proxy.pass.as_ref().unwrap();
+        assert_eq!(full.dynamic.as_deref(), Some("http://$host$request_uri"));
+        assert!(full.addrs.is_empty(), "nothing is resolved at config time");
+    }
+
+    #[test]
+    fn stream_proxy_pass_still_rejects_variables() {
+        let err = try_build(
+            r#"stream { server {
+                listen 3307;
+                proxy_pass $backend;
+            } }"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not supported here"), "{err}");
     }
 
     #[test]
