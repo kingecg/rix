@@ -528,6 +528,7 @@ cargo test -p rix --test e2e_tls
 - [需求规格](docs/require.md)
 - [架构设计](docs/design.md)（含第三方库选型）
 - [开发计划](docs/plan.md)
+- [配置语法与指令参考](docs/configuration.md)
 
 ## 已知限制
 
