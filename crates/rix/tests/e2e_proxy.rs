@@ -437,3 +437,44 @@ http {{
     assert_eq!(r.accept, common::ws::accept_key(common::ws::CLIENT_KEY));
     assert_eq!(r.echo, b"dyn");
 }
+
+/// `localhost` commonly resolves to `[::1]` before `127.0.0.1`. A request that
+/// carries a body gets a single proxy attempt, so the connector itself has to
+/// fall back to the next resolved address; otherwise socket.io's polling POST
+/// (and any upgrade with a body) fails with 502 when the backend is IPv4-only.
+#[test]
+fn post_body_falls_back_across_resolved_addresses() {
+    let b = backend("multiaddr");
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+        location /socket.io/ {{
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_pass http://localhost:{backend};
+        }}
+    }}
+}}
+"#,
+        backend = b.port
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    let r = request(
+        port,
+        "POST",
+        "/socket.io/?EIO=4&transport=polling",
+        &[("Content-Type", "text/plain;charset=UTF-8")],
+        b"40",
+    );
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    assert_eq!(r.header("x-backend"), Some("multiaddr"));
+}

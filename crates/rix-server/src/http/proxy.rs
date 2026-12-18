@@ -325,6 +325,17 @@ fn upstream_path(
     out
 }
 
+/// Authority used in the upstream URI for a direct `proxy_pass` target.
+///
+/// Keeping the configured host instead of a single pre-resolved address lets
+/// `UpstreamConnector` fall back to the next resolved address when the first
+/// one refuses the connection. Requests that carry a body (socket.io polling
+/// POST, upgrade handshakes) cannot be replayed once handed to the client, so
+/// the fallback has to happen while connecting.
+fn host_authority(host: &str, port: u16) -> String {
+    format!("{host}:{port}")
+}
+
 fn set_header(map: &mut HeaderMap, name: &str, value: &str) {
     if let (Ok(n), Ok(v)) = (
         http::header::HeaderName::from_bytes(name.as_bytes()),
@@ -472,6 +483,18 @@ pub async fn proxy(
                 None => break,
             }
         };
+
+        // A direct `proxy_pass` host may resolve to several addresses (for
+        // example `localhost` -> `[::1]` and `127.0.0.1`). Refer to it by name
+        // so the connector can try them all; a request with a body gets only
+        // one round through this loop, so per-address retries here cannot cover
+        // the fallback.
+        let target = if pass.upstream.is_none() && pass.addrs.len() > 1 {
+            host_authority(&pass.host, pass.port)
+        } else {
+            addr.to_string()
+        };
+        let addr = target.as_str();
 
         let path = upstream_path(req, pass, prefix, matcher);
         proxy_debug!(
@@ -645,6 +668,7 @@ pub async fn proxy(
                     proxy_debug!(rt, "proxy: 101 from {addr}, starting client <-> upstream tunnel");
                     if let Some(client_upgrade) = on_upgrade {
                         let log_rt = Arc::clone(rt);
+                        let tunnel_target = target.clone();
                         tokio::spawn(async move {
                             match (client_upgrade.await, upstream_upgrade.await) {
                                 (Ok(c), Ok(u)) => {
@@ -652,16 +676,16 @@ pub async fn proxy(
                                     let mut u = TokioIo::new(u);
                                     match tokio::io::copy_bidirectional(&mut c, &mut u).await {
                                         Ok((c2u, u2c)) => log_rt.error_log.debug(&format!(
-                                            "proxy: tunnel {addr} closed, client->upstream {c2u} bytes, upstream->client {u2c} bytes"
+                                            "proxy: tunnel {tunnel_target} closed, client->upstream {c2u} bytes, upstream->client {u2c} bytes"
                                         )),
                                         Err(e) => log_rt.error_log.debug(&format!(
-                                            "proxy: tunnel {addr} closed with error: {e}"
+                                            "proxy: tunnel {tunnel_target} closed with error: {e}"
                                         )),
                                     }
                                 }
                                 (c_res, u_res) => {
                                     log_rt.error_log.debug(&format!(
-                                        "proxy: upgrade failed for {addr}: client={} upstream={}",
+                                        "proxy: upgrade failed for {tunnel_target}: client={} upstream={}",
                                         c_res.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into()),
                                         u_res.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into())
                                     ));
@@ -786,13 +810,13 @@ pub async fn proxy(
     error_page_body(502)
 }
 
-fn record_upstream(req: &mut ReqState, addr: SocketAddr, status: u16, elapsed: f64) {
+fn record_upstream(req: &mut ReqState, target: &str, status: u16, elapsed: f64) {
     if !req.upstream_addr.is_empty() {
         req.upstream_addr.push_str(", ");
         req.upstream_status.push_str(", ");
         req.upstream_response_time.push_str(", ");
     }
-    req.upstream_addr.push_str(&addr.to_string());
+    req.upstream_addr.push_str(target);
     req.upstream_status.push_str(&status.to_string());
     req.upstream_response_time
         .push_str(&format!("{elapsed:.3}"));
