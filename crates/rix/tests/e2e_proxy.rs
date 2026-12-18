@@ -311,35 +311,69 @@ http {{
 }
 
 #[test]
-fn websocket_upgrade_is_tunnelled() {
-    let b1 = backend("b1");
+fn websocket_handshake_and_frames() {
+    let ws = common::ws::backend();
     let port = free_port();
-    let ws = echo_tcp(true);
-    let _srv = Server::start(&[], &proxy_config(port, &[b1.port], ws, false), port);
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 64; }}
 
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .write_all(
-            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGVzdA==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        )
-        .unwrap();
+http {{
+    map $http_upgrade $connection_upgrade {{
+        default upgrade;
+        "" close;
+    }}
+    upstream wspool {{
+        server 127.0.0.1:{ws};
+    }}
 
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        let n = stream.read(&mut byte).expect("read handshake");
-        assert_eq!(n, 1, "connection closed during handshake");
-        head.push(byte[0]);
-    }
-    let head = String::from_utf8_lossy(&head).to_string();
-    assert!(head.starts_with("HTTP/1.1 101"), "handshake: {head}");
+    server {{
+        listen 127.0.0.1:{port};
 
-    stream.write_all(b"ping").unwrap();
-    let mut echoed = [0u8; 4];
-    stream.read_exact(&mut echoed).unwrap();
-    assert_eq!(&echoed, b"ping");
+        # Plain target, original URI is preserved.
+        location /ws {{
+            proxy_pass http://127.0.0.1:{ws};
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_set_header Host $host;
+        }}
+
+        # URI replacement must still reach the backend as a websocket.
+        location /rewritten/ {{
+            proxy_pass http://127.0.0.1:{ws}/;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+        }}
+
+        # Variable target through an upstream group.
+        location /dynamic {{
+            set $target http://wspool;
+            proxy_pass $target;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+        }}
+    }}
+}}
+"#
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    let r = common::ws::roundtrip(port, "/ws", b"hello websocket").expect("websocket client");
+    assert!(r.status.contains("101"), "handshake: {}", r.head);
+    assert_eq!(r.accept, common::ws::accept_key(common::ws::CLIENT_KEY));
+    assert_eq!(r.request_line, "GET /ws HTTP/1.1");
+    assert_eq!(r.echo, b"hello websocket");
+
+    let r = common::ws::roundtrip(port, "/rewritten/chat", b"uri").expect("websocket client");
+    assert!(r.status.contains("101"), "handshake: {}", r.head);
+    assert_eq!(r.request_line, "GET /chat HTTP/1.1");
+    assert_eq!(r.echo, b"uri");
+
+    let r = common::ws::roundtrip(port, "/dynamic", b"dyn").expect("websocket client");
+    assert!(r.status.contains("101"), "handshake: {}", r.head);
+    assert_eq!(r.accept, common::ws::accept_key(common::ws::CLIENT_KEY));
+    assert_eq!(r.echo, b"dyn");
 }

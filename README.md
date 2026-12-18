@@ -505,6 +505,7 @@ cargo test -p rix --test e2e_tls
 - HTTP/3 请求体在内存中聚合，受 `client_max_body_size` 限制。
 - 限流为进程内计数，未实现跨 worker 共享内存 zone。
 - 插件 ABI 为同步调用，插件内不应执行阻塞 IO。
+- WebSocket 支持 HTTP/1.1 的 `ws://`/`wss://`（含 URI 改写、变量与 upstream 目标）；HTTP/2 的 Extended CONNECT（RFC 8441）未实现，客户端协商到 h2 时 WebSocket 握手会失败，可为该 server 去掉 `listen ... http2` 让其回退 HTTP/1.1。
 
 ## License
 
