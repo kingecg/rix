@@ -87,6 +87,7 @@ const IGNORED: &[&str] = &[
     "subrequest_output_buffer_size",
     "limit_rate",
     "limit_rate_after",
+    "gzip_buffers",
     "gzip_disable",
     "gzip_http_version",
     "gzip_proxied",
@@ -2220,5 +2221,20 @@ mod tests {
             .effective()
             .allows_type("application/json"));
         assert!(srv.locations[1].scope.gzip.effective().on);
+    }
+
+    #[test]
+    fn gzip_buffers_is_accepted_silently() {
+        let c = build(
+            r#"http {
+                gzip_buffers 16 64k;
+                server {
+                    listen 80;
+                    gzip_buffers 8 32k;
+                    location /a { gzip_buffers 4 16k; }
+                }
+            }"#,
+        );
+        assert!(c.warnings.is_empty(), "warnings: {:?}", c.warnings);
     }
 }
