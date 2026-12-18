@@ -466,6 +466,38 @@ server {
 
 示例见 [examples/autossl.conf](examples/autossl.conf)。
 
+## 调试反向代理
+
+把 `error_log` 级别调到 `debug` 即可打开代理路径的详细日志（默认 `info` 下不产生任何格式化开销）：
+
+```nginx
+error_log logs/error.log debug;
+```
+
+每个请求会依次输出：
+
+| 日志行 | 内容 |
+| --- | --- |
+| `proxy: start` | 方法、原始 URI、`proxy_pass` 目标、upstream 组名、是否变量目标、是否 upgrade、`proxy_set_header` 数量 |
+| `proxy: dynamic target` | 变量展开后的 URL、是否命中 upstream 组、DNS 解析出的地址列表 |
+| `proxy: attempt N/M` | 选中的节点地址、节点序号、sticky 是否命中、最终请求的 path |
+| `proxy: upstream request` | 发给后端的完整请求行与**全部请求头**（排查 `Upgrade`/`Connection`/`Host` 是否如预期） |
+| `proxy: upstream ... responded` | 后端状态码与耗时 |
+| `proxy: retrying ...` / `... failed ... will_retry=` | 重试原因与是否会换节点重试 |
+| `proxy: 101 ... starting client <-> upstream tunnel` | WebSocket 隧道建立 |
+| `proxy: tunnel ... closed` | 隧道关闭方向与双向字节数；`upgrade failed` 表示客户端/后端一侧的 upgrade 句柄失败 |
+
+示例：
+
+```
+[debug] proxy: start GET /ws -> http://127.0.0.1:9101 upstream=- dynamic=false upgrade=true set_headers=3
+[debug] proxy: upstream request GET http://127.0.0.1:9101/ws headers=[upgrade: websocket, connection: upgrade, sec-websocket-key: ..., host: 127.0.0.1, ...]
+[debug] proxy: upstream 127.0.0.1:9101 responded status=101 elapsed=0.002s upgrade=true
+[debug] proxy: 101 from 127.0.0.1:9101, starting client <-> upstream tunnel
+```
+
+排查 WebSocket 时重点看 `upstream request` 一行里 `upgrade`、`connection`、`sec-websocket-key` 是否都存在，以及后端返回的状态码。
+
 ## 测试
 
 ```bash

@@ -311,6 +311,66 @@ http {{
 }
 
 #[test]
+fn proxy_debug_logging_records_routing_and_upgrades() {
+    let b1 = backend("b1");
+    let ws = common::ws::backend();
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log debug;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+        location /api/ {{
+            proxy_pass http://127.0.0.1:{b1};
+        }}
+        location /ws {{
+            proxy_pass http://127.0.0.1:{ws};
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+        }}
+        location /down/ {{
+            proxy_pass http://127.0.0.1:1;
+            proxy_connect_timeout 1s;
+            proxy_read_timeout 2s;
+            proxy_next_upstream_tries 1;
+        }}
+    }}
+}}
+"#,
+        b1 = b1.port
+    );
+    let srv = Server::start(&[], &conf, port);
+
+    assert_eq!(get(port, "/api/x").status, 200);
+    let r = common::ws::roundtrip(port, "/ws", b"hi").expect("websocket client");
+    assert!(r.status.contains("101"), "handshake: {}", r.head);
+    assert_eq!(get(port, "/down/x").status, 502);
+
+    wait_until(
+        || {
+            let log = srv.log("logs/error.log");
+            [
+                "proxy: start GET /api/x",
+                "proxy: attempt 1/",
+                "proxy: upstream request GET",
+                "host: ",
+                "responded status=200",
+                "starting client <-> upstream tunnel",
+                "proxy: tunnel",
+                "will_retry=",
+            ]
+            .iter()
+            .all(|needle| log.contains(needle))
+        },
+        "proxy debug log lines",
+    );
+}
+
+#[test]
 fn websocket_handshake_and_frames() {
     let ws = common::ws::backend();
     let port = free_port();

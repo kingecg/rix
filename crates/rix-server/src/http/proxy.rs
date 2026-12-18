@@ -20,13 +20,23 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use rix_core::config::{LocationMatcher, NextUpstream, ProxyPass, ScopeConf};
+use rix_core::config::{LocationMatcher, LogLevel, NextUpstream, ProxyPass, ScopeConf};
 use rix_core::vars::expand;
 
 use super::body::{empty, error_page_body, BoxError, RixBody};
 use super::request::ReqState;
 use crate::lb::Upstream;
 use crate::runtime::HttpRuntime;
+
+/// Debug logging for the proxy path. Enabled with `error_log ... debug;`; the
+/// level check happens before formatting so it is free when disabled.
+macro_rules! proxy_debug {
+    ($rt:expr, $($arg:tt)*) => {
+        if $rt.error_log.enabled(LogLevel::Debug) {
+            $rt.error_log.debug(&format!($($arg)*));
+        }
+    };
+}
 
 pub struct ProxyClient {
     pub client: Client<UpstreamConnector, RixBody>,
@@ -260,6 +270,12 @@ async fn resolve_dynamic(
     if addrs.is_empty() {
         return Err(format!("proxy_pass `{url}` resolved to no address"));
     }
+    proxy_debug!(
+        rt,
+        "proxy: dynamic target `{url}` -> scheme={scheme} host={host} port={port} upstream={} addrs={:?}",
+        upstream.as_deref().unwrap_or("-"),
+        addrs
+    );
     Ok(ProxyPass {
         scheme: scheme.to_string(),
         host,
@@ -354,6 +370,19 @@ pub async fn proxy(
     prefix: &str,
     matcher: &LocationMatcher,
 ) -> Response<RixBody> {
+    proxy_debug!(
+        rt,
+        "proxy: start {} {} -> {}://{}:{} upstream={} dynamic={} upgrade={} set_headers={}",
+        req.method,
+        req.uri,
+        pass.scheme,
+        pass.host,
+        pass.port,
+        pass.upstream.as_deref().unwrap_or("-"),
+        pass.dynamic.is_some(),
+        req.header_str("upgrade").is_some(),
+        scope.proxy.set_headers.len()
+    );
     let resolved = if pass.dynamic.is_some() {
         match resolve_dynamic(rt, req, pass).await {
             Ok(p) => Some(p),
@@ -445,6 +474,16 @@ pub async fn proxy(
         };
 
         let path = upstream_path(req, pass, prefix, matcher);
+        proxy_debug!(
+            rt,
+            "proxy: attempt {}/{} addr={} node={:?} sticky={} path={}",
+            attempt + 1,
+            max_tries,
+            addr,
+            node_idx,
+            sticky_hit,
+            path
+        );
         let uri_str = format!("{}://{}{}", pass.scheme, addr, path);
         let Ok(uri) = uri_str.parse::<Uri>() else {
             last_err = Some(SendError::Other(format!(
@@ -515,6 +554,22 @@ pub async fn proxy(
             headers.remove(TRANSFER_ENCODING);
         }
 
+        if rt.error_log.enabled(LogLevel::Debug) {
+            let mut dump = String::new();
+            for (name, value) in &headers {
+                if !dump.is_empty() {
+                    dump.push_str(", ");
+                }
+                dump.push_str(name.as_str());
+                dump.push_str(": ");
+                dump.push_str(value.to_str().unwrap_or("<binary>"));
+            }
+            rt.error_log.debug(&format!(
+                "proxy: upstream request {} {} headers=[{dump}]",
+                req.method, uri_str
+            ));
+        }
+
         let mut builder = Request::builder()
             .method(req.method.clone())
             .uri(uri)
@@ -553,6 +608,14 @@ pub async fn proxy(
                     }
                 }
                 record_upstream(req, addr, status, elapsed);
+                proxy_debug!(
+                    rt,
+                    "proxy: upstream {} responded status={} elapsed={:.3}s upgrade={}",
+                    addr,
+                    status,
+                    elapsed,
+                    upgrade_requested && status == 101
+                );
                 last_status = Some(status);
 
                 if status >= 500
@@ -560,6 +623,14 @@ pub async fn proxy(
                     && attempt + 1 < max_tries
                     && !had_body
                 {
+                    proxy_debug!(
+                        rt,
+                        "proxy: retrying after status={} from {} (attempt {}/{})",
+                        status,
+                        addr,
+                        attempt + 1,
+                        max_tries
+                    );
                     if let Some(idx) = node_idx {
                         if let Some(up) = upstream {
                             up.report_failure(idx);
@@ -571,17 +642,36 @@ pub async fn proxy(
                 // WebSocket / HTTP upgrade
                 if upgrade_requested && status == 101 {
                     let upstream_upgrade = hyper::upgrade::on(&mut resp);
+                    proxy_debug!(rt, "proxy: 101 from {addr}, starting client <-> upstream tunnel");
                     if let Some(client_upgrade) = on_upgrade {
+                        let log_rt = Arc::clone(rt);
                         tokio::spawn(async move {
                             match (client_upgrade.await, upstream_upgrade.await) {
                                 (Ok(c), Ok(u)) => {
                                     let mut c = TokioIo::new(c);
                                     let mut u = TokioIo::new(u);
-                                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                                    match tokio::io::copy_bidirectional(&mut c, &mut u).await {
+                                        Ok((c2u, u2c)) => log_rt.error_log.debug(&format!(
+                                            "proxy: tunnel {addr} closed, client->upstream {c2u} bytes, upstream->client {u2c} bytes"
+                                        )),
+                                        Err(e) => log_rt.error_log.debug(&format!(
+                                            "proxy: tunnel {addr} closed with error: {e}"
+                                        )),
+                                    }
                                 }
-                                _ => {}
+                                (c_res, u_res) => {
+                                    log_rt.error_log.debug(&format!(
+                                        "proxy: upgrade failed for {addr}: client={} upstream={}",
+                                        c_res.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into()),
+                                        u_res.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into())
+                                    ));
+                                }
                             }
                         });
+                    } else {
+                        rt.error_log.debug(&format!(
+                            "proxy: upstream {addr} sent 101 but the client request has no upgrade handle"
+                        ));
                     }
                 }
 
@@ -654,6 +744,15 @@ pub async fn proxy(
                     SendError::Other(m) => m.clone(),
                 };
                 record_upstream(req, addr, 0, started.elapsed().as_secs_f64());
+                proxy_debug!(
+                    rt,
+                    "proxy: upstream {addr} attempt {}/{} failed: {msg} (will_retry={})",
+                    attempt + 1,
+                    max_tries,
+                    attempt + 1 < max_tries
+                        && should_retry(&retry_conf, 0, timeout, true)
+                        && !had_body
+                );
                 last_err = Some(e);
                 if attempt + 1 < max_tries
                     && should_retry(&retry_conf, 0, timeout, true)
