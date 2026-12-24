@@ -1,0 +1,196 @@
+# Gitee Go 流水线：RIX 发行版
+#
+# 触发：推送 v 开头的 Tag（如 v0.1.0）。
+# 构建：在 Linux 构建节点上用 zig 作为交叉链接器（cargo-zigbuild），
+#       release 模式构建 4 个目标，打包后由 Gitee Release 插件发布。
+#
+# 目标矩阵：
+#   Linux   amd64 / arm64   x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu（glibc >= 2.17）
+#   Windows amd64 / arm64   x86_64-pc-windows-gnullvm / aarch64-pc-windows-gnullvm
+#
+# 暂不产出 macOS 产物：darwin 目标链接时需要 macOS SDK 里的系统框架
+# （Security / CoreFoundation），纯 zig 交叉链接无法提供，需另备 SDK 或 macOS 构建机。
+version: '1.0'
+name: rix-release
+displayName: RIX 发行版
+
+triggers:
+  push:
+    tags:
+      prefix:
+        - v
+
+variables:
+  # 由构建阶段通过 GITEE_PARAMS 覆盖为真实版本号，这里只是兜底默认值
+  RIX_TAG: v0.0.0
+
+stages:
+  - name: build
+    displayName: 交叉编译
+    strategy: naturally
+    trigger: auto
+    steps:
+      - step: build@gcc
+        name: cross_build
+        displayName: release 交叉编译（4 个目标）
+        gccVersion: '10.3'
+        commands: |
+          set -eu
+
+          # 带 .2.17 后缀的条目表示最低 glibc 版本，仅用于 zig；产物名会自动去掉后缀
+          TARGETS="x86_64-unknown-linux-gnu
+          aarch64-unknown-linux-gnu.2.17
+          x86_64-pc-windows-gnullvm
+          aarch64-pc-windows-gnullvm"
+
+          # ---- 1. Rust 工具链（USTC 镜像）----
+          if ! command -v cargo >/dev/null 2>&1; then
+            export RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static
+            export RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup
+            wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          . "$HOME/.cargo/env"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc --version
+
+          # ---- 2. crates.io 镜像 ----
+          mkdir -p "$HOME/.cargo"
+          if [ ! -f "$HOME/.cargo/config.toml" ]; then
+          cat > "$HOME/.cargo/config.toml" <<TOML_EOF
+          [source.crates-io]
+          replace-with = "ustc"
+
+          [source.ustc]
+          registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+          TOML_EOF
+          fi
+
+          # ---- 3. zig + cargo-zigbuild ----
+          # 版本固定为已验证组合，升级 zig 时需同步验证 cargo-zigbuild
+          ZIG_VERSION=0.17.1
+          if ! command -v zig >/dev/null 2>&1; then
+            ZIG_INDEX=$(wget -qO- https://ziglang.org/download/index.json)
+            ZIG_TARBALL=$(printf '%s' "$ZIG_INDEX" | jq -r --arg v "$ZIG_VERSION" '.[$v]["x86_64-linux"].tarball')
+            echo "zig $ZIG_VERSION <- $ZIG_TARBALL"
+            mkdir -p "$HOME/zig"
+            wget -qO /tmp/zig.tar.xz "$ZIG_TARBALL"
+            tar -xf /tmp/zig.tar.xz -C "$HOME/zig" --strip-components=1
+            export PATH="$HOME/zig:$PATH"
+          fi
+          zig version
+
+          if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+            cargo install --locked cargo-zigbuild --version 0.25.1
+          fi
+
+          # ---- 4. 版本号与 Tag ----
+          VERSION=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rix") | .version')
+          TAG=$(git describe --tags --exact-match 2>/dev/null || true)
+          [ -n "$TAG" ] || TAG="v$VERSION"
+          echo "version=$VERSION tag=$TAG"
+          echo "RIX_VERSION=$VERSION" >> GITEE_PARAMS
+          echo "RIX_TAG=$TAG" >> GITEE_PARAMS
+
+          # ---- 5. 安装交叉编译目标 ----
+          HOST=$(rustc -vV | sed -n 's/^host: //p')
+          for t in $TARGETS; do
+            base=${t%%.*}
+            if [ "$base" != "$HOST" ]; then
+              rustup target add "$base"
+            fi
+          done
+
+          # ---- 6. 逐目标构建 + 打包 ----
+          DIST=dist/release
+          STAGE_ROOT=dist/stage
+          rm -rf "$DIST" "$STAGE_ROOT"
+          mkdir -p "$DIST" "$STAGE_ROOT"
+
+          for t in $TARGETS; do
+            base=${t%%.*}
+            out="target/$base/release"
+            echo "==> $base"
+
+            if [ "$base" = "$HOST" ]; then
+              cargo build --release --locked --target "$base" -p rix
+            else
+              cargo zigbuild --release --locked --target "$t" -p rix
+            fi
+
+            # 动态模块（cdylib）尽力而为：某个目标链接失败不影响主程序发布
+            if [ "$base" = "$HOST" ]; then
+              cargo build --release --locked --target "$base" -p rix-mod-hello -p rix-mod-autossl \
+                || echo "!! $base：模块编译失败，产物不含 modules/"
+            else
+              cargo zigbuild --release --locked --target "$t" -p rix-mod-hello -p rix-mod-autossl \
+                || echo "!! $base：模块编译失败，产物不含 modules/"
+            fi
+
+            stage="$STAGE_ROOT/$base"
+            mkdir -p "$stage/modules"
+            case "$base" in
+              *windows*) cp "$out/rix.exe" "$stage/"; lib_prefix=""; lib_ext=dll ;;
+              *)         cp "$out/rix" "$stage/"; lib_prefix=lib; lib_ext=so ;;
+            esac
+            for m in hello autossl; do
+              lib="$out/${lib_prefix}rix_mod_$m.$lib_ext"
+              if [ -f "$lib" ]; then
+                cp "$lib" "$stage/modules/"
+              fi
+            done
+            cp LICENSE README.md "$stage/"
+
+            case "$base" in
+              *windows*) (cd "$STAGE_ROOT" && zip -qr "../release/rix-$base.zip" "$base") ;;
+              *)         (cd "$STAGE_ROOT" && tar -czf "../release/rix-$base.tar.gz" "$base") ;;
+            esac
+          done
+
+          # ---- 7. 发行说明（release@gitee 的 description 读取该文件）----
+          cat > "$DIST/release-note.md" <<NOTE_EOF
+          # RIX $TAG
+
+          - 版本：$VERSION
+          - 提交：${GITEE_COMMIT:-unknown}
+          - 构建号：${GITEE_PIPELINE_BUILD_NUMBER:-unknown}
+          - 工具链：$(rustc --version)
+
+          ## 下载
+
+          | 文件 | 目标平台 |
+          | --- | --- |
+          | rix-x86_64-unknown-linux-gnu.tar.gz | Linux amd64（glibc >= 2.17） |
+          | rix-aarch64-unknown-linux-gnu.tar.gz | Linux arm64（glibc >= 2.17） |
+          | rix-x86_64-pc-windows-gnullvm.zip | Windows amd64 |
+          | rix-aarch64-pc-windows-gnullvm.zip | Windows arm64 |
+
+          压缩包内包含 rix 可执行文件、modules/ 动态模块、LICENSE 与 README。
+          当前暂不提供 macOS 产物。
+          NOTE_EOF
+
+          ls -lh "$DIST"
+        artifacts:
+          - name: RIX_ARTIFACTS
+            path:
+              - ./dist/release
+
+  - name: release
+    displayName: 创建发行版
+    strategy: naturally
+    trigger: auto
+    steps:
+      - step: release@gitee
+        name: release_gitee
+        displayName: Gitee Release
+        releaseName: RIX ${RIX_TAG}
+        description: dist/release/release-note.md
+        tagName: ${RIX_TAG}
+        upstreamArtifact:
+          - RIX_ARTIFACTS
+        assertFiles:
+          - dist/release/rix-x86_64-unknown-linux-gnu.tar.gz
+          - dist/release/rix-aarch64-unknown-linux-gnu.tar.gz
+          - dist/release/rix-x86_64-pc-windows-gnullvm.zip
+          - dist/release/rix-aarch64-pc-windows-gnullvm.zip
+        prerelease: false
+        allowUpdate: true

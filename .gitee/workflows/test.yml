@@ -1,0 +1,55 @@
+# Gitee Go 流水线：单元测试
+#
+# 触发：向 master 分支 push、以及向 master 发起的 Pull Request。
+# Gitee Go 的云端编译镜像里没有 Rust 工具链，所以在任务内先用 rustup 安装 stable。
+version: '1.0'
+name: rix-test
+displayName: RIX 单元测试
+
+triggers:
+  push:
+    branches:
+      precise:
+        - master
+  pr:
+    branches:
+      precise:
+        - master
+
+stages:
+  - name: test
+    displayName: 单元测试
+    strategy: naturally
+    trigger: auto
+    steps:
+      - step: build@gcc
+        name: cargo_test
+        displayName: cargo test（全 workspace）
+        gccVersion: '10.3'
+        commands: |
+          set -eu
+
+          # ---- 1. Rust 工具链（USTC 镜像，避免境外下载超时）----
+          if ! command -v cargo >/dev/null 2>&1; then
+            export RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static
+            export RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup
+            wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          . "$HOME/.cargo/env"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc --version
+
+          # ---- 2. crates.io 镜像 ----
+          mkdir -p "$HOME/.cargo"
+          if [ ! -f "$HOME/.cargo/config.toml" ]; then
+          cat > "$HOME/.cargo/config.toml" <<TOML_EOF
+          [source.crates-io]
+          replace-with = "ustc"
+
+          [source.ustc]
+          registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+          TOML_EOF
+          fi
+
+          # ---- 3. 全量测试（含 e2e 集成测试）----
+          cargo test --workspace --all-targets --locked
