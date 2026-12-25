@@ -102,10 +102,11 @@ stages:
           done
 
           # ---- 6. 逐目标构建 + 打包 ----
-          DIST=dist/release
+          # 归档直接放在仓库根目录：产物暂存与 release 插件都按相对路径查找文件，
+          # 放根目录可避免暂存/还原时对 ./dist/release 这类目录的路径歧义
           STAGE_ROOT=dist/stage
-          rm -rf "$DIST" "$STAGE_ROOT"
-          mkdir -p "$DIST" "$STAGE_ROOT"
+          rm -rf "$STAGE_ROOT" rix-*.tar.gz rix-*.zip rix-release-note.md
+          mkdir -p "$STAGE_ROOT"
 
           for t in $TARGETS; do
             base=${t%%.*}
@@ -142,13 +143,13 @@ stages:
             cp LICENSE README.md "$stage/"
 
             case "$base" in
-              *windows*) (cd "$STAGE_ROOT" && zip -qr "../release/rix-$base.zip" "$base") ;;
-              *)         (cd "$STAGE_ROOT" && tar -czf "../release/rix-$base.tar.gz" "$base") ;;
+              *windows*) (cd "$STAGE_ROOT" && zip -qr "../../rix-$base.zip" "$base") ;;
+              *)         (cd "$STAGE_ROOT" && tar -czf "../../rix-$base.tar.gz" "$base") ;;
             esac
           done
 
           # ---- 7. 发行说明（release@gitee 的 description 读取该文件）----
-          cat > "$DIST/release-note.md" <<NOTE_EOF
+          cat > rix-release-note.md <<NOTE_EOF
           # RIX $TAG
 
           - 版本：$VERSION
@@ -169,11 +170,17 @@ stages:
           当前暂不提供 macOS 产物。
           NOTE_EOF
 
-          ls -lh "$DIST"
+          echo "---- 构建产物（仓库根目录）----"
+          pwd
+          ls -lh rix-*.tar.gz rix-*.zip rix-release-note.md
         artifacts:
           - name: RIX_ARTIFACTS
             path:
-              - ./dist/release
+              - rix-x86_64-unknown-linux-gnu.tar.gz
+              - rix-aarch64-unknown-linux-gnu.tar.gz
+              - rix-x86_64-pc-windows-gnullvm.zip
+              - rix-aarch64-pc-windows-gnullvm.zip
+              - rix-release-note.md
 
   - name: release
     displayName: 创建发行版
@@ -184,14 +191,14 @@ stages:
         name: release_gitee
         displayName: Gitee Release
         releaseName: RIX ${RIX_TAG}
-        description: dist/release/release-note.md
+        description: rix-release-note.md
         tagName: ${RIX_TAG}
         upstreamArtifact:
           - RIX_ARTIFACTS
         assertFiles:
-          - dist/release/rix-x86_64-unknown-linux-gnu.tar.gz
-          - dist/release/rix-aarch64-unknown-linux-gnu.tar.gz
-          - dist/release/rix-x86_64-pc-windows-gnullvm.zip
-          - dist/release/rix-aarch64-pc-windows-gnullvm.zip
+          - rix-x86_64-unknown-linux-gnu.tar.gz
+          - rix-aarch64-unknown-linux-gnu.tar.gz
+          - rix-x86_64-pc-windows-gnullvm.zip
+          - rix-aarch64-pc-windows-gnullvm.zip
         prerelease: false
         allowUpdate: true
