@@ -1,7 +1,8 @@
 # Gitee Go 流水线：RIX 发行版
 #
 # 触发：推送 v 开头的 Tag（如 v0.1.0）。
-# 构建：在 Linux 构建节点上用 zig 作为交叉链接器（cargo-zigbuild），
+# 构建：在 Linux 构建节点上用 zig 作为交叉链接器（cargo-zigbuild）：
+#       zig 压缩包随仓库放在 .workflow/ 下，构建时直接解压使用。
 #       release 模式构建 4 个目标，打包后由 Gitee Release 插件发布。
 #
 # 目标矩阵：
@@ -66,15 +67,15 @@ stages:
           fi
 
           # ---- 3. zig + cargo-zigbuild ----
-          # 版本固定为已验证组合，升级 zig 时需同步验证 cargo-zigbuild
-          ZIG_VERSION=0.17.1
+          # zig 直接用仓库里自带的压缩包解压，不依赖外网下载
+          ZIG_ARCHIVE=.workflow/zig-x86_64-linux-0.17.1.tar.xz
           if ! command -v zig >/dev/null 2>&1; then
-            ZIG_INDEX=$(wget -qO- https://ziglang.org/download/index.json)
-            ZIG_TARBALL=$(printf '%s' "$ZIG_INDEX" | jq -r --arg v "$ZIG_VERSION" '.[$v]["x86_64-linux"].tarball')
-            echo "zig $ZIG_VERSION <- $ZIG_TARBALL"
+            if [ ! -f "$ZIG_ARCHIVE" ]; then
+              echo "!! 缺少 zig 压缩包：$ZIG_ARCHIVE" >&2
+              exit 1
+            fi
             mkdir -p "$HOME/zig"
-            wget -qO /tmp/zig.tar.xz "$ZIG_TARBALL"
-            tar -xf /tmp/zig.tar.xz -C "$HOME/zig" --strip-components=1
+            tar -xf "$ZIG_ARCHIVE" -C "$HOME/zig" --strip-components=1
             export PATH="$HOME/zig:$PATH"
           fi
           zig version
