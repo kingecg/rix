@@ -100,6 +100,18 @@ impl AcmeState {
     }
 }
 
+/// Register a pending token for tests in other modules of this crate.
+#[cfg(test)]
+pub(crate) fn set_test_challenge(token: &str, key_authorization: &str) {
+    state().set_challenge(token, key_authorization);
+}
+
+/// Remove a token registered by [`set_test_challenge`].
+#[cfg(test)]
+pub(crate) fn clear_test_challenge(token: &str) {
+    state().clear_challenge(token);
+}
+
 /// Answer an HTTP-01 validation request, if the token is currently pending.
 pub fn challenge_response(path: &str) -> Option<String> {
     let token = path.strip_prefix(CHALLENGE_PREFIX)?;

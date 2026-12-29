@@ -403,6 +403,67 @@ http {{
 }
 
 #[test]
+fn slow_upload_does_not_delay_response() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+        location /health {{
+            return 200 "ok\n";
+        }}
+    }}
+}}
+"#
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    // Announce a body and send only one byte of it. The declared length is
+    // within the limit, so the response must go out without waiting for the
+    // rest of the upload.
+    sock.write_all(
+        b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx",
+    )
+    .expect("write");
+    sock.flush().unwrap();
+
+    let start = Instant::now();
+    let mut head = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let elapsed = start.elapsed();
+    let text = String::from_utf8_lossy(&head);
+    assert!(text.starts_with("HTTP/1.1 200"), "response: {text}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "response was delayed by the unread body: {elapsed:?}"
+    );
+}
+
+#[test]
 fn h2c_preface_split_across_segments() {
     use std::io::{Read, Write};
     use std::net::TcpStream;

@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use http::header::LOCATION;
+use http::header::{CONTENT_LENGTH, LOCATION};
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
 use hyper::upgrade::OnUpgrade;
@@ -19,6 +19,10 @@ use super::request::ReqState;
 use super::static_file;
 use crate::runtime::HttpRuntime;
 use crate::security;
+
+/// Upper bound for reading a request body that no handler consumes, so an
+/// oversized chunked upload can still be rejected with 413.
+const BODY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct ReqInput {
     pub method: Method,
@@ -38,10 +42,16 @@ pub async fn handle(
     body: RixBody,
     on_upgrade: Option<OnUpgrade>,
 ) -> Response<RixBody> {
+    let mut leftover = Some(body);
     // ACME HTTP-01 validation is answered before vhost/plugin processing so it
-    // works even while the certificate for the domain is still pending.
+    // works even while the certificate for the domain is still pending. No
+    // server is selected yet, so the http-level body limit applies.
     if input.method == Method::GET {
         if let Some(key_authorization) = crate::acme::challenge_response(input.uri.path()) {
+            let limit = effective_body_limit(&rt, &rt.http.scope);
+            if early_body_too_large(&input.headers, &mut leftover, limit).await {
+                return error_page_body(413);
+            }
             return super::body::text_response(200, key_authorization, "text/plain");
         }
     }
@@ -52,6 +62,10 @@ pub async fn handle(
         .map(str::to_string)
         .unwrap_or_default();
     let Some(server) = rt.router.select_server(input.local.port(), &host) else {
+        let limit = effective_body_limit(&rt, &rt.http.scope);
+        if early_body_too_large(&input.headers, &mut leftover, limit).await {
+            return error_page_body(413);
+        }
         return error_page_body(404);
     };
     let mut req = ReqState::new(
@@ -68,29 +82,28 @@ pub async fn handle(
     );
 
     apply_maps(&rt, &mut req);
-    let mut leftover = Some(body);
     let mut applied_limit: Option<u64> = None;
     let (mut resp, logger) = if let Some(short) = rt.plugins.on_request(&mut req) {
-        (
-            super::body::text_response(short.status, short.body, &short.content_type),
-            req.server.access_log.clone(),
-        )
+        // The plugin answers before location matching, so the server scope's
+        // body limit applies to the unread request body.
+        let limit = effective_body_limit(&rt, &req.server.conf.scope);
+        let resp = if early_body_too_large(&req.headers, &mut leftover, limit).await {
+            error_page_body(413)
+        } else {
+            super::body::text_response(short.status, short.body, &short.content_type)
+        };
+        (resp, req.server.access_log.clone())
     } else {
         serve(&rt, &mut req, &mut leftover, &mut applied_limit, on_upgrade).await
     };
 
     // Handlers that do not read the request body (static files, `return`, ...)
-    // still have to reject oversized streaming bodies with 413, so drain what is
-    // left: the limiter wrapper stops reading at `limit + 1` bytes.
-    if applied_limit.is_some() {
-        if let Some(b) = leftover.take() {
-            if let Ok(Err(e)) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), b.collect()).await
-            {
-                if crate::http::body::is_body_too_large(&*e) {
-                    resp = error_page_body(413);
-                }
-            }
+    // still have to reject oversized streaming bodies with 413. `serve` has
+    // already checked `Content-Length`; only a body without a length is read,
+    // so a slow upload with a declared length cannot delay the response.
+    if let Some(limit) = applied_limit {
+        if read_oversize(&req.headers, leftover.take(), limit).await {
+            resp = error_page_body(413);
         }
     }
 
@@ -502,6 +515,57 @@ fn apply_rewrites(req: &mut ReqState, scope: &ScopeConf, uri: &mut Uri) -> RwOut
     RwOutcome::Done
 }
 
+/// Declared request body length, when the client sent a valid
+/// `Content-Length`. Hyper has already validated the header syntax.
+fn declared_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Reject an oversized request body for a response produced without a handler
+/// reading the body (ACME challenge, unknown virtual host, plugin short
+/// response).
+///
+/// A declared `Content-Length` decides immediately, so a slow upload never
+/// delays the response. Only a body without a length (chunked / HTTP/2) is
+/// read to detect an oversized stream.
+async fn early_body_too_large(
+    headers: &HeaderMap,
+    body: &mut Option<RixBody>,
+    limit: u64,
+) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    if let Some(cl) = declared_content_length(headers) {
+        return cl > limit;
+    }
+    read_oversize(headers, body.take(), limit).await
+}
+
+/// Read an unread request body until it ends or exceeds `limit`.
+///
+/// Bodies with a declared `Content-Length` are not read: the header already
+/// decided their size, and waiting for a slow upload would delay the response.
+/// The read is bounded by [`BODY_DRAIN_TIMEOUT`]; on timeout or a transport
+/// error the body seen so far was within the limit and the response goes out
+/// unchanged.
+async fn read_oversize(headers: &HeaderMap, body: Option<RixBody>, limit: u64) -> bool {
+    if limit == 0 || declared_content_length(headers).is_some() {
+        return false;
+    }
+    let Some(body) = body else {
+        return false;
+    };
+    let limited = super::body::limit_body(body, limit);
+    match tokio::time::timeout(BODY_DRAIN_TIMEOUT, limited.collect()).await {
+        Ok(Err(e)) => super::body::is_body_too_large(&*e),
+        _ => false,
+    }
+}
+
 /// `client_max_body_size` in effect for this scope. Location/server values win
 /// (they already carry inherited settings); otherwise nginx's 1 MiB default.
 fn effective_body_limit(rt: &HttpRuntime, scope: &rix_core::config::ScopeConf) -> u64 {
@@ -589,4 +653,156 @@ fn referer_ok(conf: &rix_core::config::RefererConf, req: &ReqState) -> bool {
         &req.host(),
         &req.server.conf.names,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::PluginRegistry;
+    use bytes::Bytes;
+    use rix_core::config::{GzipConfig, HttpConf, ListenConf, LogLevel, ServerConf, ServerName};
+    use rix_log::ErrorLog;
+
+    const LIMIT: u64 = 16;
+
+    fn runtime(port: u16) -> Arc<HttpRuntime> {
+        let scope = ScopeConf {
+            client_max_body_size: Some(LIMIT),
+            ..Default::default()
+        };
+        let server = ServerConf {
+            id: 0,
+            listens: vec![ListenConf {
+                addr: "127.0.0.1".parse().unwrap(),
+                port,
+                ssl: false,
+                http2: false,
+                quic: false,
+                default_server: false,
+                reuseport: false,
+                udp: false,
+                proxy_protocol: false,
+            }],
+            names: vec![ServerName::Exact("example.com".into())],
+            ssl: None,
+            ssl_protocols: vec![],
+            scope,
+            locations: vec![],
+            plugin_directives: vec![],
+            display_name: "example.com".into(),
+        };
+        let http = HttpConf {
+            scope: rix_core::config::ScopeConf {
+                client_max_body_size: Some(LIMIT),
+                ..Default::default()
+            },
+            servers: vec![Arc::new(server)],
+            upstreams: Default::default(),
+            log_formats: Default::default(),
+            limit_req_zones: Default::default(),
+            limit_conn_zones: Default::default(),
+            maps: vec![],
+            types: Default::default(),
+            gzip: GzipConfig::default(),
+            http2_max_concurrent_streams: 128,
+            default_type: "text/plain".into(),
+            plugins: vec![],
+        };
+        crate::runtime::build_http_runtime(
+            Arc::new(http),
+            PluginRegistry::empty(),
+            ErrorLog::stderr(LogLevel::Error),
+            std::path::Path::new("/tmp"),
+        )
+        .expect("build runtime")
+    }
+
+    fn input(port: u16, method: Method, uri: &str, headers: HeaderMap) -> ReqInput {
+        ReqInput {
+            method,
+            uri: uri.parse().unwrap(),
+            version: Version::HTTP_11,
+            headers,
+            peer: "127.0.0.1:5555".parse().unwrap(),
+            local: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            scheme: "http",
+            conn_id: 1,
+            conn_requests: 1,
+        }
+    }
+
+    async fn status(rt: Arc<HttpRuntime>, input: ReqInput, body: RixBody) -> u16 {
+        handle(rt, input, body, None).await.status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn acme_challenge_rejects_oversized_body() {
+        crate::acme::set_test_challenge("tok413", "tok413.thumb");
+        let rt = runtime(9101);
+        let path = "/.well-known/acme-challenge/tok413";
+
+        assert_eq!(
+            status(
+                Arc::clone(&rt),
+                input(9101, Method::GET, path, HeaderMap::new()),
+                super::super::body::full(Bytes::new()),
+            )
+            .await,
+            200
+        );
+
+        // Declared length over the limit: rejected without reading the body.
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("64"));
+        assert_eq!(
+            status(
+                Arc::clone(&rt),
+                input(9101, Method::GET, path, headers),
+                super::super::body::full(vec![b'x'; 64]),
+            )
+            .await,
+            413
+        );
+
+        // Length-less (chunked / HTTP/2) body over the limit is read and rejected.
+        assert_eq!(
+            status(
+                Arc::clone(&rt),
+                input(9101, Method::GET, path, HeaderMap::new()),
+                super::super::body::full(vec![b'x'; 64]),
+            )
+            .await,
+            413
+        );
+        crate::acme::clear_test_challenge("tok413");
+    }
+
+    #[tokio::test]
+    async fn unknown_server_rejects_oversized_body() {
+        let rt = runtime(9102);
+        // Port 9199 has no server block, so the request takes the 404 path.
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("8"));
+        assert_eq!(
+            status(
+                Arc::clone(&rt),
+                input(9199, Method::POST, "/", headers),
+                super::super::body::full(vec![b'x'; 8]),
+            )
+            .await,
+            404
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("64"));
+        assert_eq!(
+            status(
+                Arc::clone(&rt),
+                input(9199, Method::POST, "/", headers),
+                super::super::body::full(vec![b'x'; 64]),
+            )
+            .await,
+            413
+        );
+    }
 }

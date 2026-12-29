@@ -98,6 +98,7 @@ http {{
     server {{
         listen 127.0.0.1:{port};
         root html;
+        client_max_body_size 16;
         location / {{
             try_files $uri $uri/ =404;
         }}
@@ -118,6 +119,12 @@ http {{
 
     let r = get(port, "/hello?name=Bob");
     assert_eq!(r.text(), "hi Bob\n");
+
+    // The plugin short response must still enforce client_max_body_size.
+    let r = request(port, "POST", "/hello", &[], b"hi");
+    assert_eq!(r.status, 200, "body: {}", r.text());
+    let r = request(port, "POST", "/hello", &[], &[b'x'; 64]);
+    assert_eq!(r.status, 413);
 
     // `-t` loads modules, so deployment mistakes fail validation.
     let status = std::process::Command::new(bin())
