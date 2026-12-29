@@ -246,6 +246,17 @@ async fn sleep_until_next(rt: &AcmeRuntime) {
 }
 
 async fn issue(rt: &AcmeRuntime) -> anyhow::Result<()> {
+    // HTTP-01 tokens must stay served until the CA has fetched them, i.e. until
+    // the order reports ready; only then are they removed.
+    let mut pending: Vec<String> = Vec::new();
+    let result = issue_order(rt, &mut pending).await;
+    for token in &pending {
+        state().clear_challenge(token);
+    }
+    result
+}
+
+async fn issue_order(rt: &AcmeRuntime, pending: &mut Vec<String>) -> anyhow::Result<()> {
     let account = login(rt).await?;
     let identifiers: Vec<Identifier> = rt
         .domains
@@ -275,9 +286,8 @@ async fn issue(rt: &AcmeRuntime) -> anyhow::Result<()> {
         let token = challenge.token.clone();
         let key_authorization = challenge.key_authorization().as_str().to_string();
         state().set_challenge(&token, &key_authorization);
-        let ready = challenge.set_ready().await;
-        state().clear_challenge(&token);
-        ready?;
+        pending.push(token);
+        challenge.set_ready().await?;
     }
 
     let status = order.poll_ready(&RetryPolicy::default()).await?;
@@ -339,13 +349,28 @@ fn load_stored(storage: &Path) -> anyhow::Result<(String, String)> {
 }
 
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, data)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Create the file with 0600 from the start: a write-then-chmod sequence
+        // leaves the key readable for a moment.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)?;
+        f.flush()?;
+        // Tighten an existing file that was created with wider permissions.
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
+    }
 }
 
 fn certified_from_pem(cert_pem: &str, key_pem: &str) -> anyhow::Result<CertifiedKey> {

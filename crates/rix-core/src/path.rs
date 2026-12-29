@@ -24,12 +24,22 @@ pub fn decode_path(raw: &str) -> Option<String> {
 /// Normalize a request path (already percent-decoded). Any attempt to escape the
 /// document root via `..` yields `None`.
 pub fn normalize_path(p: &str) -> Option<NormalizedPath> {
-    if !p.starts_with('/') {
+    // Windows treats `\` as a path separator, so a decoded `%5c` must be
+    // normalized like `/` or `..\..` would slip past the traversal check.
+    #[cfg(windows)]
+    let is_sep = |c: char| c == '/' || c == '\\';
+    #[cfg(not(windows))]
+    let is_sep = |c: char| c == '/';
+    normalize_with(p, is_sep)
+}
+
+fn normalize_with(p: &str, is_sep: impl Fn(char) -> bool) -> Option<NormalizedPath> {
+    if !p.starts_with('/') && !p.starts_with('\\') {
         return None;
     }
-    let trailing_slash = p.ends_with('/');
+    let trailing_slash = p.ends_with('/') || p.ends_with('\\');
     let mut segments: Vec<&str> = Vec::new();
-    for seg in p.split('/') {
+    for seg in p.split(is_sep) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -115,6 +125,17 @@ mod tests {
     fn decodes() {
         assert_eq!(decode_and_normalize("/a%20b").unwrap().path, "/a b");
         assert!(decode_and_normalize("/a%00b").is_none());
+    }
+
+    #[test]
+    fn windows_separators() {
+        let win = |c: char| c == '/' || c == '\\';
+        assert!(normalize_with("/a\\..\\..\\x", win).is_none());
+        assert_eq!(normalize_with("/a\\b/c", win).unwrap().path, "/a/b/c");
+        assert!(normalize_with("\\a", win).is_some());
+        // On Unix a backslash is an ordinary file-name character.
+        let unix = |c: char| c == '/';
+        assert!(normalize_with("/a\\..\\..\\x", unix).is_some());
     }
 
     #[test]

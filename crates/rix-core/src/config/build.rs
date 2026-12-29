@@ -387,13 +387,11 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let handled = self.parse_scope_directive(d, &mut scope, Ctx::Http)?;
-            if !handled {
-                if !IGNORED.contains(&d.name.as_str()) {
-                    self.warn(
-                        d,
-                        format!("unknown directive `{}` in http context, ignored", d.name),
-                    );
-                }
+            if !handled && !IGNORED.contains(&d.name.as_str()) {
+                self.warn(
+                    d,
+                    format!("unknown directive `{}` in http context, ignored", d.name),
+                );
             }
         }
         // nginx's default access log.
@@ -1479,7 +1477,7 @@ fn parse_return(d: &Directive) -> Result<ReturnConf, ConfigError> {
     } else {
         None
     };
-    if status >= 300 && status < 400 && body.is_none() {
+    if (300..400).contains(&status) && body.is_none() {
         return Err(d.err("redirect status requires a target"));
     }
     Ok(ReturnConf { status, body })

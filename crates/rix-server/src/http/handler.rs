@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use http::header::{CONTENT_LENGTH, LOCATION};
+use http::header::LOCATION;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri, Version};
 use hyper::upgrade::OnUpgrade;
 
@@ -79,14 +79,16 @@ pub async fn handle(
     rt.plugins.on_response(&mut req, &mut resp);
     req.status = resp.status().as_u16();
     req.request_time = Some(req.start.elapsed());
-    req.body_bytes_sent = resp
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    req.bytes_sent = req.body_bytes_sent + 128;
-    logger.log(&req);
+    // `body_bytes_sent` can only be known once the body has actually been sent
+    // (gzip removes Content-Length; proxy responses stream), so the access log
+    // entry is written when the body finishes.
+    let mut log_req = req;
+    let body = std::mem::replace(resp.body_mut(), super::body::empty());
+    *resp.body_mut() = super::body::with_on_end(body, move |bytes| {
+        log_req.body_bytes_sent = bytes;
+        log_req.bytes_sent = bytes + 128;
+        logger.log(&log_req);
+    });
     resp
 }
 
@@ -126,6 +128,7 @@ async fn serve(
     let mut logger = req.server.access_log.clone();
     let mut guards: Vec<security::ConnGuard> = Vec::new();
     let mut server_rewritten = false;
+    let mut body_limited = false;
 
     loop {
         hops += 1;
@@ -146,7 +149,9 @@ async fn serve(
         req.if_proxy_pass = None;
 
         // Request body size is rejected before any rewrite/handler phase runs,
-        // mirroring nginx's request-header processing.
+        // mirroring nginx's request-header processing. A body without
+        // `Content-Length` (chunked / HTTP2) gets a limiting wrapper so the
+        // limit also applies while streaming to the upstream or the file sink.
         if let Some(limit) = scope.client_max_body_size {
             if limit > 0 {
                 if let Some(cl) = req
@@ -155,6 +160,12 @@ async fn serve(
                 {
                     if cl > limit {
                         return (error_page_body(413), logger);
+                    }
+                }
+                if !body_limited {
+                    body_limited = true;
+                    if let Some(b) = body.take() {
+                        body = Some(super::body::limit_body(b, limit));
                     }
                 }
             }
@@ -499,12 +510,6 @@ fn build_return(r: &ReturnConf, req: &ReqState) -> Response<RixBody> {
     if let Ok(code) = StatusCode::from_u16(status) {
         *resp.status_mut() = code;
     }
-    if !body.is_empty() {
-        let _ = resp.headers_mut().insert(
-            CONTENT_LENGTH,
-            HeaderValue::from_str(&body.len().to_string()).unwrap(),
-        );
-    }
     resp
 }
 
@@ -555,6 +560,3 @@ fn referer_ok(conf: &rix_core::config::RefererConf, req: &ReqState) -> bool {
         &req.server.conf.names,
     )
 }
-
-#[allow(dead_code)]
-fn unused(_: &Response<RixBody>) {}

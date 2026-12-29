@@ -84,7 +84,11 @@ impl RateLimiter {
                     seen: now,
                 }
             });
-        if self.ops.fetch_add(1, Ordering::Relaxed) % 8192 == 0 {
+        if self
+            .ops
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(8192)
+        {
             self.cleanup(now);
         }
         allowed
@@ -200,8 +204,8 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
         let b64 = base64::engine::general_purpose::STANDARD.encode(digest);
         return ct_eq(b64.as_bytes(), rest.as_bytes());
     }
-    if stored.starts_with("$apr1$") {
-        let Some(salt) = stored[6..].split('$').next() else {
+    if let Some(rest) = stored.strip_prefix("$apr1$") {
+        let Some(salt) = rest.split('$').next() else {
             return false;
         };
         let computed = apr1_hash(password, salt);
@@ -405,10 +409,8 @@ pub fn referer_allowed(
                         return true;
                     }
                 }
-                ServerName::Regex(re) => {
-                    if re.is_match(&ref_host) {
-                        return true;
-                    }
+                ServerName::Regex(re) if re.is_match(&ref_host) => {
+                    return true;
                 }
                 _ => {}
             }

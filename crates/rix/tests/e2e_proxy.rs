@@ -4,7 +4,7 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use common::*;
@@ -477,4 +477,107 @@ http {{
     );
     assert_eq!(r.status, 200, "body: {}", r.text());
     assert_eq!(r.header("x-backend"), Some("multiaddr"));
+}
+
+#[test]
+fn chunked_body_over_limit_returns_413() {
+    let b = backend("limit");
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+        client_max_body_size 16;
+        location / {{
+            proxy_pass http://127.0.0.1:{backend};
+        }}
+    }}
+}}
+"#,
+        backend = b.port
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    // A body without Content-Length must still be capped while streaming.
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let _ = sock.write_all(
+        b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    let _ = sock.write_all(b"20\r\n");
+    let _ = sock.write_all(&[b'a'; 32]);
+    let _ = sock.write_all(b"\r\n0\r\n\r\n");
+
+    let mut head = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    assert!(text.starts_with("HTTP/1.1 413"), "response: {text}");
+}
+
+#[test]
+fn access_log_reports_upstream_timing_and_body_bytes() {
+    let b = backend("log");
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 64; }}
+
+http {{
+    log_format up '$upstream_addr $upstream_status $upstream_connect_time $upstream_response_time $body_bytes_sent';
+    access_log logs/up.log up;
+
+    server {{
+        listen 127.0.0.1:{port};
+        location / {{
+            proxy_pass http://127.0.0.1:{backend};
+        }}
+    }}
+}}
+"#,
+        backend = b.port
+    );
+    let srv = Server::start(&[], &conf, port);
+    let r = get(port, "/");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "backend=log\n");
+
+    wait_until(
+        || !srv.log("logs/up.log").trim().is_empty(),
+        "access log entry",
+    );
+    let log = srv.log("logs/up.log");
+    let line = log.lines().next().unwrap_or_default();
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(fields.len(), 5, "line: {line}");
+    assert_eq!(fields[1], "200", "line: {line}");
+    // A fresh upstream connection: the connect time must be measured, not "-".
+    assert!(
+        fields[2].parse::<f64>().is_ok(),
+        "connect time must be numeric: {line}"
+    );
+    assert!(
+        fields[3].parse::<f64>().is_ok(),
+        "response time must be numeric: {line}"
+    );
+    assert_eq!(fields[4], "12", "body_bytes_sent: {line}");
 }

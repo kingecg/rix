@@ -29,7 +29,7 @@ pub async fn serve(
             let Ok(mut h3_conn) = h3_conn else {
                 return;
             };
-            let local = local.unwrap_or_else(|| peer);
+            let local = local.unwrap_or(peer);
             let conn_id = CONN_SEQ.fetch_add(1, Ordering::Relaxed);
             let mut requests = 0u64;
             loop {
@@ -63,7 +63,10 @@ async fn handle_request(
         return;
     };
     let rt = shared.load_full();
-    let limit = rt.http.scope.client_max_body_size.unwrap_or(1 << 20);
+    let (parts, _) = req.into_parts();
+    // Resolve the vhost/location up front so `client_max_body_size` from the
+    // server and location blocks also applies to HTTP/3 bodies.
+    let limit = body_limit(&rt, local, &parts);
     let mut body: Vec<u8> = Vec::new();
     loop {
         match stream.recv_data().await {
@@ -71,7 +74,7 @@ async fn handle_request(
                 use bytes::Buf;
                 let c = chunk.chunk();
                 body.extend_from_slice(c);
-                if body.len() as u64 > limit {
+                if limit > 0 && body.len() as u64 > limit {
                     let resp = crate::http::body::error_page_body(413);
                     send_response(&mut stream, resp).await;
                     return;
@@ -81,7 +84,6 @@ async fn handle_request(
             Err(_) => return,
         }
     }
-    let (parts, _) = req.into_parts();
     let input = ReqInput {
         method: parts.method,
         uri: parts.uri,
@@ -95,6 +97,28 @@ async fn handle_request(
     };
     let resp = handler::handle(rt, input, full(body), None).await;
     send_response(&mut stream, resp).await;
+}
+
+/// `client_max_body_size` for this request: location beats server beats http,
+/// `0` meaning unlimited.
+fn body_limit(rt: &HttpRuntime, local: std::net::SocketAddr, parts: &http::request::Parts) -> u64 {
+    let host = parts
+        .headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let mut limit = rt.http.scope.client_max_body_size.unwrap_or(1 << 20);
+    if let Some(server) = rt.router.select_server(local.port(), host) {
+        if let Some(v) = rt
+            .router
+            .match_location(&server, parts.uri.path())
+            .scope
+            .client_max_body_size
+        {
+            limit = v;
+        }
+    }
+    limit
 }
 
 async fn send_response<S, B>(

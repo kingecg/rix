@@ -7,7 +7,7 @@ RIX 目标是在**配置兼容 nginx** 的前提下，提供静态托管、虚�
 ## 特性
 
 - **配置兼容 nginx**：支持 `main/http/server/location/upstream/stream/map` 上下文、`include` 通配、变量展开、`rewrite`、`return`、`try_files`、`error_page` 等常用指令。
-- **多协议**：HTTP/1.1、HTTP/2（h2 / h2c）、HTTP/3（QUIC），TLS 1.2/1.3 + SNI + ALPN。
+- **多协议**：HTTP/1.1、HTTP/2（TLS ALPN `h2`，明文 `h2c` 走 prior-knowledge 与 HTTP/1.1 同端口共存）、HTTP/3（QUIC），TLS 1.2/1.3 + SNI + ALPN。
 - **静态资源**：`root`/`alias`、`index`、目录跳转、autoindex、ETag/Last-Modified 条件请求、Range、HEAD。
 - **反向代理**：连接池、HTTP/HTTPS 上游、URI 改写、请求/响应头处理、超时、被动健康检查与 `proxy_next_upstream` 重试。
 - **负载均衡**：平滑加权轮询、`least_conn`、`ip_hash`、`hash`（含 consistent）、`random`、`backup`。

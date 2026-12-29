@@ -114,13 +114,8 @@ impl Writer {
             let mut flush_ack: Option<SyncSender<()>> = None;
             Self::handle(&mut self, first, &mut buf, &mut flush_ack);
             // Drain whatever else is immediately available to batch syscalls.
-            loop {
-                match rx.try_recv() {
-                    Ok(m) => {
-                        Self::handle(&mut self, m, &mut buf, &mut flush_ack);
-                    }
-                    Err(_) => break,
-                }
+            while let Ok(m) = rx.try_recv() {
+                Self::handle(&mut self, m, &mut buf, &mut flush_ack);
             }
             if !buf.is_empty() {
                 if let Err(e) = self.file.write_all(&buf) {

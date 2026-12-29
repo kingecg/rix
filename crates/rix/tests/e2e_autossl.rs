@@ -15,7 +15,7 @@ fn plugin_path() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-fn tls_config(port: u16, plugin: &std::path::Path, listen: &str, directive: &str) -> String {
+fn tls_config(_port: u16, plugin: &std::path::Path, listen: &str, directive: &str) -> String {
     format!(
         r#"
 worker_processes 1;

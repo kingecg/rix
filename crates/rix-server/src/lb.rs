@@ -244,6 +244,26 @@ impl Upstream {
     }
 }
 
+/// Keeps a node's active connection count raised for as long as the guard
+/// lives, so `least_conn` sees the in-flight request.
+pub struct ActiveGuard {
+    upstream: Arc<Upstream>,
+    idx: usize,
+}
+
+impl ActiveGuard {
+    pub fn new(upstream: Arc<Upstream>, idx: usize) -> Self {
+        upstream.begin(idx);
+        ActiveGuard { upstream, idx }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.upstream.end(self.idx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +344,24 @@ mod tests {
         );
         let token = up.token(1).unwrap();
         assert_eq!(up.find_by_token(&token), Some(1));
+    }
+
+    #[test]
+    fn least_conn_counts_in_flight_requests() {
+        let up = Arc::new(upstream(
+            LbPolicy::LeastConn,
+            vec![node(1, 1, false), node(2, 1, false)],
+            false,
+        ));
+        assert_eq!(up.select("", &[]), Some(0));
+        {
+            let _guard = ActiveGuard::new(Arc::clone(&up), 0);
+            assert_eq!(up.select("", &[]), Some(1), "busy node must be avoided");
+        }
+        assert_eq!(
+            up.select("", &[]),
+            Some(0),
+            "guard release restores balance"
+        );
     }
 }

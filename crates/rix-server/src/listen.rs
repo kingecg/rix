@@ -152,6 +152,7 @@ pub async fn start(
         let seq = Arc::clone(&conn_seq);
         let fallback = conn_config(&http);
         let bind_addr = p.addr;
+        let http2 = p.http2;
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -165,6 +166,7 @@ pub async fn start(
                             local,
                             conn_id: id,
                             scheme,
+                            http2,
                             config: cfg,
                         };
                         let state = Arc::clone(&shared);

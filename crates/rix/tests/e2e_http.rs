@@ -111,6 +111,10 @@ fn static_files_conditional_range_and_gzip() {
         r.header("content-length").is_none(),
         "length is unknown when streamed"
     );
+    assert!(
+        r.header("etag").is_none(),
+        "the gzip representation must not reuse the strong ETag"
+    );
 
     let r = get_with(port, "/assets/app.js", &[("Range", "bytes=0-9")]);
     assert_eq!(r.status, 206);
@@ -223,6 +227,9 @@ http {{
         location = /go {{
             return 302 https://example.com/;
         }}
+        location = /local {{
+            return 302 /new/;
+        }}
         location / {{
             try_files $uri $uri/ =404;
         }}
@@ -240,6 +247,13 @@ http {{
     let r = get(port, "/go");
     assert_eq!(r.status, 302);
     assert_eq!(r.header("location"), Some("https://example.com/"));
+
+    // A redirect target must not be echoed as a body with its own length.
+    let r = get(port, "/local");
+    assert_eq!(r.status, 302);
+    assert_eq!(r.header("location"), Some("/new/"));
+    assert!(r.body.is_empty());
+    assert!(matches!(r.header("content-length"), None | Some("0")));
 
     assert_eq!(get(port, "/missing").status, 404);
     assert_eq!(get(port, "/").status, 200);
@@ -271,4 +285,56 @@ http {{
 
     let r = request(port, "POST", "/", &[], &[b'x'; 64]);
     assert_eq!(r.status, 413);
+}
+
+#[test]
+fn cleartext_h2c_prior_knowledge() {
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 128; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port} http2;
+        location / {{
+            return 200 "ok\n";
+        }}
+    }}
+}}
+"#
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    // HTTP/1.1 must keep working on the same cleartext listener.
+    assert_eq!(get(port, "/").status, 200);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let status = rt.block_on(async move {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = http::Request::builder()
+            .uri(format!("http://127.0.0.1:{port}/"))
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.version(), http::Version::HTTP_2);
+        resp.status().as_u16()
+    });
+    assert_eq!(status, 200);
 }

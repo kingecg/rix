@@ -291,7 +291,7 @@ server/location 引用；引用不存在的 zone 会告警。
 | `proxy_hide_header NAME` | 从响应中移除该头 |
 | `proxy_pass_request_headers on\|off` | 是否透传客户端请求头，默认 on |
 | `proxy_http_version 1.0\|1.1` | 解析保存（上游固定使用 HTTP/1.1） |
-| `proxy_connect_timeout TIME` | 解析保存（当前连接超时未单独生效，统一受 `proxy_read_timeout` 约束） |
+| `proxy_connect_timeout TIME` | 建立上游连接（TCP + TLS 握手）的超时，默认 60s；仅作用于新建连接，复用连接池时不生效 |
 | `proxy_read_timeout TIME` | 等待上游响应头的超时，默认 60s |
 | `proxy_send_timeout TIME` | 解析保存 |
 | `proxy_next_upstream ...` | `error timeout invalid_header http_500 http_502 http_503 http_504 http_403 http_404 off` |

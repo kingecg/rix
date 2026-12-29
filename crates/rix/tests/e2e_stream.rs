@@ -155,3 +155,49 @@ http {{
         "unexpected output: {msg}"
     );
 }
+
+#[test]
+fn stream_proxy_timeout_is_idle_based() {
+    let echo = echo_tcp(false);
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 128; }}
+
+stream {{
+    server {{
+        listen 127.0.0.1:{port};
+        proxy_pass 127.0.0.1:{echo};
+        proxy_timeout 1s;
+    }}
+}}
+"#
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    // Total session time exceeds proxy_timeout, but no single idle gap does, so
+    // the session must survive (nginx semantics: timeout per read).
+    for _ in 0..6 {
+        tcp.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        let n = tcp.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    // Idle longer than proxy_timeout -> session is closed.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut buf = [0u8; 8];
+    assert_eq!(
+        tcp.read(&mut buf).unwrap_or(0),
+        0,
+        "idle session must close"
+    );
+}

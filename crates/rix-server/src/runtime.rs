@@ -91,7 +91,7 @@ pub fn build_http_runtime(
         .any(|l| l.port == 80 && !l.quic);
     for srv in &http.servers {
         let access_log = cache.get(&srv.scope.access_log)?;
-        let locations = build_locations(&srv, &srv.locations, &mut cache, &mut auth_paths)?;
+        let locations = build_locations(srv, &srv.locations, &mut cache, &mut auth_paths)?;
         collect_auth(&srv.scope, &mut auth_paths);
         let acme = build_acme(srv, &plugins, &error_log, prefix, plain_http_on_80)?;
         servers.push(Arc::new(ServerRuntime {

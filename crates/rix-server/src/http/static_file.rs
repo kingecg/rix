@@ -113,20 +113,12 @@ pub async fn serve_file(
     // Conditional requests
     if let Some(inm) = req.header_str("if-none-match") {
         if etag_matches(inm, &etag) {
-            let mut resp = status_response(304);
-            resp.headers_mut()
-                .insert(ETAG, HeaderValue::from_str(&etag).unwrap());
-            if let Some(m) = modified {
-                if let Ok(v) = HeaderValue::from_str(&http_util::http_date(m)) {
-                    resp.headers_mut().insert(LAST_MODIFIED, v);
-                }
-            }
-            return resp;
+            return not_modified(&etag, modified);
         }
     } else if let (Some(ims), Some(m)) = (req.header_str("if-modified-since"), modified) {
         if let Some(t) = http_util::parse_http_date(ims) {
             if m <= t + std::time::Duration::from_secs(1) {
-                return status_response(304);
+                return not_modified(&etag, modified);
             }
         }
     }
@@ -186,6 +178,20 @@ pub async fn serve_file(
         CONTENT_LENGTH,
         HeaderValue::from_str(&body_len.to_string()).unwrap(),
     );
+    resp
+}
+
+/// 304 response carrying the validators, so caches can revalidate.
+fn not_modified(etag: &str, modified: Option<SystemTime>) -> Response<RixBody> {
+    let mut resp = status_response(304);
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(ETAG, v);
+    }
+    if let Some(m) = modified {
+        if let Ok(v) = HeaderValue::from_str(&http_util::http_date(m)) {
+            resp.headers_mut().insert(LAST_MODIFIED, v);
+        }
+    }
     resp
 }
 

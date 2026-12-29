@@ -4,11 +4,10 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST, SET_COOKIE, TRANSFER_ENCODING, UPGRADE};
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri, Version};
 use http_body_util::BodyExt;
@@ -25,8 +24,42 @@ use rix_core::vars::expand;
 
 use super::body::{empty, error_page_body, BoxError, RixBody};
 use super::request::ReqState;
-use crate::lb::Upstream;
+use crate::lb::{ActiveGuard, Upstream};
 use crate::runtime::HttpRuntime;
+
+/// Connection-establishment probe for the current request.
+///
+/// `proxy_connect_timeout` and `$upstream_connect_time` need to observe the
+/// connector, which hyper drives inside the request future, so the probe is
+/// carried in task-local storage and read from [`UpstreamConnector::call`].
+#[derive(Debug)]
+struct ConnectProbe {
+    timeout: Duration,
+    elapsed: Mutex<Option<Duration>>,
+}
+
+impl ConnectProbe {
+    fn new(timeout: Duration) -> Arc<Self> {
+        Arc::new(ConnectProbe {
+            timeout,
+            elapsed: Mutex::new(None),
+        })
+    }
+
+    fn record(&self, d: Duration) {
+        if let Ok(mut slot) = self.elapsed.lock() {
+            *slot = Some(d);
+        }
+    }
+
+    fn take(&self) -> Option<Duration> {
+        self.elapsed.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+tokio::task_local! {
+    static CONNECT_PROBE: Arc<ConnectProbe>;
+}
 
 /// Debug logging for the proxy path. Enabled with `error_log ... debug;`; the
 /// level check happens before formatting so it is free when disabled.
@@ -71,7 +104,9 @@ pub struct UpstreamConnector {
 
 pub enum MaybeTlsStream {
     Plain(TcpStream),
-    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+    /// Boxed: a TLS session is much larger than a plain socket, and every
+    /// proxied connection stores one of these.
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for MaybeTlsStream {
@@ -82,7 +117,7 @@ impl AsyncRead for MaybeTlsStream {
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             MaybeTlsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            MaybeTlsStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
         }
     }
 }
@@ -95,21 +130,21 @@ impl AsyncWrite for MaybeTlsStream {
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             MaybeTlsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            MaybeTlsStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             MaybeTlsStream::Plain(s) => Pin::new(s).poll_flush(cx),
-            MaybeTlsStream::Tls(s) => Pin::new(s).poll_flush(cx),
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             MaybeTlsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            MaybeTlsStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            MaybeTlsStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
 }
@@ -143,47 +178,64 @@ impl tower_service::Service<Uri> for UpstreamConnector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let tls = self.tls.clone();
         Box::pin(async move {
-            let host = uri
-                .host()
-                .ok_or_else(|| ConnectError("missing host in upstream URI".into()))?
-                .to_string();
-            let https = uri.scheme_str() == Some("https");
-            let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map_err(|e| ConnectError(format!("resolve {host}:{port}: {e}")))?
-                .collect();
-            let mut last_err = None;
-            let mut tcp = None;
-            for addr in addrs {
-                match TcpStream::connect(addr).await {
-                    Ok(s) => {
-                        tcp = Some(s);
-                        break;
+            let probe = CONNECT_PROBE.try_with(Arc::clone).ok();
+            let started = Instant::now();
+            let connect = async move {
+                let host = uri
+                    .host()
+                    .ok_or_else(|| ConnectError("missing host in upstream URI".into()))?
+                    .to_string();
+                let https = uri.scheme_str() == Some("https");
+                let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .map_err(|e| ConnectError(format!("resolve {host}:{port}: {e}")))?
+                    .collect();
+                let mut last_err = None;
+                let mut tcp = None;
+                for addr in addrs {
+                    match TcpStream::connect(addr).await {
+                        Ok(s) => {
+                            tcp = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
                     }
-                    Err(e) => last_err = Some(e),
+                }
+                let tcp = tcp.ok_or_else(|| {
+                    ConnectError(format!(
+                        "connect {host}:{port}: {}",
+                        last_err
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "no address".into())
+                    ))
+                })?;
+                let _ = tcp.set_nodelay(true);
+                if https {
+                    let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+                        .map_err(|e| ConnectError(format!("invalid TLS SNI `{host}`: {e}")))?;
+                    let stream = tls
+                        .connect(server_name, tcp)
+                        .await
+                        .map_err(|e| ConnectError(format!("TLS handshake failed: {e}")))?;
+                    Ok(TokioIo::new(MaybeTlsStream::Tls(Box::new(stream))))
+                } else {
+                    Ok(TokioIo::new(MaybeTlsStream::Plain(tcp)))
+                }
+            };
+            let result = match probe.as_ref().map(|p| p.timeout) {
+                Some(limit) => match tokio::time::timeout(limit, connect).await {
+                    Ok(r) => r,
+                    Err(_) => Err(ConnectError(format!("connect timeout after {limit:?}"))),
+                },
+                None => connect.await,
+            };
+            if result.is_ok() {
+                if let Some(p) = &probe {
+                    p.record(started.elapsed());
                 }
             }
-            let tcp = tcp.ok_or_else(|| {
-                ConnectError(format!(
-                    "connect {host}:{port}: {}",
-                    last_err
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "no address".into())
-                ))
-            })?;
-            let _ = tcp.set_nodelay(true);
-            if https {
-                let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-                    .map_err(|e| ConnectError(format!("invalid TLS SNI `{host}`: {e}")))?;
-                let stream = tls
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|e| ConnectError(format!("TLS handshake failed: {e}")))?;
-                Ok(TokioIo::new(MaybeTlsStream::Tls(stream)))
-            } else {
-                Ok(TokioIo::new(MaybeTlsStream::Plain(tcp)))
-            }
+            result
         })
     }
 }
@@ -484,6 +536,13 @@ pub async fn proxy(
             }
         };
 
+        // Keep the node's active-connection count raised until this attempt's
+        // response body is done, so `least_conn` reflects in-flight requests.
+        let mut node_guard = match (node_idx, upstream) {
+            (Some(i), Some(up)) => Some(ActiveGuard::new(Arc::clone(up), i)),
+            _ => None,
+        };
+
         // A direct `proxy_pass` host may resolve to several addresses (for
         // example `localhost` -> `[::1]` and `127.0.0.1`). Refer to it by name
         // so the connector can try them all; a request with a body gets only
@@ -585,7 +644,11 @@ pub async fn proxy(
                 }
                 dump.push_str(name.as_str());
                 dump.push_str(": ");
-                dump.push_str(value.to_str().unwrap_or("<binary>"));
+                if is_sensitive_header(name.as_str()) {
+                    dump.push_str("<redacted>");
+                } else {
+                    dump.push_str(value.to_str().unwrap_or("<binary>"));
+                }
             }
             rt.error_log.debug(&format!(
                 "proxy: upstream request {} {} headers=[{dump}]",
@@ -609,17 +672,25 @@ pub async fn proxy(
         };
 
         let started = Instant::now();
-        let send = rt.client.client.request(out);
+        // Time-box only the connection establishment with `proxy_connect_timeout`;
+        // the overall request stays bounded by `proxy_read_timeout`.
+        let probe = ConnectProbe::new(connect_timeout);
+        let send = CONNECT_PROBE.scope(Arc::clone(&probe), rt.client.client.request(out));
         let result = match tokio::time::timeout(read_timeout, send).await {
             Ok(Ok(r)) => Ok(r),
-            Ok(Err(e)) => Err(if e.is_connect() {
-                SendError::Other(format!("connect: {e}"))
-            } else {
-                SendError::Other(e.to_string())
-            }),
+            Ok(Err(e)) => {
+                if crate::http::body::is_body_too_large(&e) {
+                    return error_page_body(413);
+                }
+                Err(if e.is_connect() {
+                    SendError::Other(format!("connect: {e}"))
+                } else {
+                    SendError::Other(e.to_string())
+                })
+            }
             Err(_) => Err(SendError::Timeout),
         };
-        let _ = connect_timeout;
+        let connect_elapsed = probe.take();
 
         match result {
             Ok(mut resp) => {
@@ -630,7 +701,7 @@ pub async fn proxy(
                         up.report_success(idx);
                     }
                 }
-                record_upstream(req, addr, status, elapsed);
+                record_upstream(req, addr, status, elapsed, connect_elapsed);
                 proxy_debug!(
                     rt,
                     "proxy: upstream {} responded status={} elapsed={:.3}s upgrade={}",
@@ -669,7 +740,11 @@ pub async fn proxy(
                     if let Some(client_upgrade) = on_upgrade {
                         let log_rt = Arc::clone(rt);
                         let tunnel_target = target.clone();
+                        // The tunnel outlives the response, so the node stays
+                        // counted as active until the connection closes.
+                        let tunnel_guard = node_guard.take();
                         tokio::spawn(async move {
+                            let _tunnel_guard = tunnel_guard;
                             match (client_upgrade.await, upstream_upgrade.await) {
                                 (Ok(c), Ok(u)) => {
                                     let mut c = TokioIo::new(c);
@@ -729,6 +804,10 @@ pub async fn proxy(
                 let mut out = Response::new(body);
                 *out.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
                 *out.headers_mut() = out_headers;
+                if let Some(guard) = node_guard.take() {
+                    let body = std::mem::replace(out.body_mut(), empty());
+                    *out.body_mut() = crate::http::body::with_guard(body, guard);
+                }
 
                 if let (Some(sticky_conf), Some(idx), false) = (sticky, node_idx, sticky_hit) {
                     if let Some(up) = upstream {
@@ -757,7 +836,10 @@ pub async fn proxy(
                 return out;
             }
             Err(e) => {
-                let timeout = matches!(e, SendError::Timeout);
+                // No connect duration recorded and the budget already spent
+                // means the connection itself timed out -> 504 like nginx.
+                let timeout = matches!(e, SendError::Timeout)
+                    || (connect_elapsed.is_none() && started.elapsed() >= connect_timeout);
                 if let Some(idx) = node_idx {
                     if let Some(up) = upstream {
                         up.report_failure(idx);
@@ -767,7 +849,13 @@ pub async fn proxy(
                     SendError::Timeout => "upstream timed out".to_string(),
                     SendError::Other(m) => m.clone(),
                 };
-                record_upstream(req, addr, 0, started.elapsed().as_secs_f64());
+                record_upstream(
+                    req,
+                    addr,
+                    0,
+                    started.elapsed().as_secs_f64(),
+                    connect_elapsed,
+                );
                 proxy_debug!(
                     rt,
                     "proxy: upstream {addr} attempt {}/{} failed: {msg} (will_retry={})",
@@ -810,20 +898,56 @@ pub async fn proxy(
     error_page_body(502)
 }
 
-fn record_upstream(req: &mut ReqState, target: &str, status: u16, elapsed: f64) {
+fn record_upstream(
+    req: &mut ReqState,
+    target: &str,
+    status: u16,
+    elapsed: f64,
+    connect: Option<Duration>,
+) {
     if !req.upstream_addr.is_empty() {
         req.upstream_addr.push_str(", ");
         req.upstream_status.push_str(", ");
         req.upstream_response_time.push_str(", ");
+        req.upstream_connect_time.push_str(", ");
     }
     req.upstream_addr.push_str(target);
     req.upstream_status.push_str(&status.to_string());
     req.upstream_response_time
         .push_str(&format!("{elapsed:.3}"));
-    req.upstream_connect_time.push_str(&format!("{elapsed:.3}"));
+    match connect {
+        Some(d) => req
+            .upstream_connect_time
+            .push_str(&format!("{:.3}", d.as_secs_f64())),
+        // Reused pooled connection or failed handshake: nginx logs "-".
+        None => req.upstream_connect_time.push('-'),
+    }
 }
 
-/// `$upstream_*` bytes helper (unused placeholder for future buffering support).
-pub fn body_bytes(_b: &Bytes) -> usize {
-    _b.len()
+/// Headers whose values must not be written to the error log.
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name,
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_sensitive_header;
+
+    #[test]
+    fn sensitive_headers_are_redacted() {
+        assert!(is_sensitive_header("authorization"));
+        assert!(is_sensitive_header("proxy-authorization"));
+        assert!(is_sensitive_header("cookie"));
+        assert!(is_sensitive_header("set-cookie"));
+        assert!(!is_sensitive_header("accept"));
+        assert!(!is_sensitive_header("x-forwarded-for"));
+    }
 }

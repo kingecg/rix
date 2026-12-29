@@ -5,6 +5,8 @@ use http::{header, HeaderValue, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type RixBody = BoxBody<Bytes, BoxError>;
@@ -56,5 +58,214 @@ pub async fn collect_limited(body: RixBody, limit: u64) -> Result<Bytes, &'stati
     match limited.collect().await {
         Ok(c) => Ok(c.to_bytes()),
         Err(_) => Err("body too large"),
+    }
+}
+
+/// Marker error returned when a request body exceeds `client_max_body_size`.
+///
+/// The error travels through the proxy as a body error; `proxy` walks the error
+/// chain to translate it into a 413 instead of a 502.
+#[derive(Debug)]
+pub struct BodyTooLarge;
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request body too large")
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
+/// True when an error chain contains [`BodyTooLarge`].
+pub fn is_body_too_large(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(err);
+    while let Some(e) = cur {
+        if e.is::<BodyTooLarge>() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+struct LimitedBody {
+    inner: RixBody,
+    remaining: u64,
+}
+
+impl http_body::Body for LimitedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let len = data.len() as u64;
+                    if len > this.remaining {
+                        this.remaining = 0;
+                        return Poll::Ready(Some(Err(Box::new(BodyTooLarge))));
+                    }
+                    this.remaining -= len;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Cap the number of body bytes that may pass through. `limit == 0` disables it.
+pub fn limit_body(body: RixBody, limit: u64) -> RixBody {
+    if limit == 0 {
+        return body;
+    }
+    BoxBody::new(LimitedBody {
+        inner: body,
+        remaining: limit,
+    })
+}
+
+/// Body wrapper that counts data bytes and invokes a callback once the body is
+/// finished (or dropped after an aborted response). Used to log the real
+/// `body_bytes_sent`, which `Content-Length` cannot provide for gzip or
+/// streamed proxy responses.
+struct TailBody {
+    inner: RixBody,
+    bytes: u64,
+    on_end: Option<Box<dyn FnOnce(u64) + Send + Sync>>,
+}
+
+impl TailBody {
+    fn finish(&mut self) {
+        if let Some(f) = self.on_end.take() {
+            f(self.bytes);
+        }
+    }
+}
+
+impl Drop for TailBody {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl http_body::Body for TailBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        let out = Pin::new(&mut this.inner).poll_frame(cx);
+        match &out {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    this.bytes += data.len() as u64;
+                }
+            }
+            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => this.finish(),
+            Poll::Pending => {}
+        }
+        out
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Wrap a body so `on_end` receives the number of data bytes actually sent.
+pub fn with_on_end(body: RixBody, on_end: impl FnOnce(u64) + Send + Sync + 'static) -> RixBody {
+    BoxBody::new(TailBody {
+        inner: body,
+        bytes: 0,
+        on_end: Some(Box::new(on_end)),
+    })
+}
+
+/// Body wrapper that owns a guard value until the response body is done.
+struct GuardedBody<G> {
+    inner: RixBody,
+    _guard: G,
+}
+
+impl<G: Unpin> http_body::Body for GuardedBody<G> {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Keep `guard` alive for as long as the body is being sent.
+pub fn with_guard<G: Send + Sync + Unpin + 'static>(body: RixBody, guard: G) -> RixBody {
+    BoxBody::new(GuardedBody {
+        inner: body,
+        _guard: guard,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn limit_body_rejects_streams_over_limit() {
+        let body = limit_body(full(Bytes::from_static(b"0123456789")), 4);
+        let err = body.collect().await.unwrap_err();
+        assert!(is_body_too_large(&*err));
+    }
+
+    #[tokio::test]
+    async fn limit_body_allows_streams_within_limit() {
+        let body = limit_body(full(Bytes::from_static(b"0123")), 4);
+        let got = body.collect().await.unwrap().to_bytes();
+        assert_eq!(got, Bytes::from_static(b"0123"));
+    }
+
+    #[tokio::test]
+    async fn with_on_end_reports_sent_bytes() {
+        let seen = Arc::new(AtomicU64::new(0));
+        let target = Arc::clone(&seen);
+        let body = with_on_end(full(Bytes::from_static(b"hello")), move |n| {
+            target.store(n, Ordering::SeqCst);
+        });
+        let got = body.collect().await.unwrap().to_bytes();
+        assert_eq!(got, Bytes::from_static(b"hello"));
+        assert_eq!(seen.load(Ordering::SeqCst), 5);
     }
 }

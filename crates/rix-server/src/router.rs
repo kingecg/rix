@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn priority() {
         let mut regex = loc(LocationMatcher::Regex, r"\.php$", vec![]);
-        regex.regex = Some(regex::Regex::new(r"\.php$").unwrap().into());
+        regex.regex = Some(regex::Regex::new(r"\.php$").unwrap());
         let locs = vec![
             loc(LocationMatcher::Prefix, "/", vec![]),
             loc(LocationMatcher::Prefix, "/static/", vec![]),

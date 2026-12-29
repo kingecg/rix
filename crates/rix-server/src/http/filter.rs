@@ -223,9 +223,7 @@ fn maybe_gzip(
 
     let placeholder = super::body::empty();
     let (parts, body) = std::mem::replace(resp, Response::new(placeholder)).into_parts();
-    let stream = body
-        .into_data_stream()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
+    let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = StreamReader::new(stream);
     let encoder = GzipEncoder::with_quality(reader, Level::Precise(g.comp_level as i32));
     let body: RixBody = http_body_util::BodyExt::boxed(http_body_util::BodyExt::map_err(
@@ -237,6 +235,9 @@ fn maybe_gzip(
     new_resp
         .headers_mut()
         .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    // The compressed representation differs from the identity one, so a strong
+    // ETag would let caches/range requests mix them up.
+    drop_etag(&mut new_resp);
     if g.vary {
         new_resp
             .headers_mut()

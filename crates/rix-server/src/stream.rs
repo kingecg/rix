@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
 use rix_core::config::{ListenConf, ProxyPass, StreamConf};
 use rix_log::AccessLogger;
 
-use crate::lb::Upstream;
+use crate::lb::{ActiveGuard, Upstream};
 
 pub struct StreamServer {
     pub listen: ListenConf,
@@ -56,14 +56,29 @@ pub fn build(conf: &StreamConf) -> anyhow::Result<Arc<StreamRuntime>> {
     }))
 }
 
-fn pick_addr(rt: &StreamRuntime, srv: &StreamServer) -> Option<std::net::SocketAddr> {
+fn pick(rt: &StreamRuntime, srv: &StreamServer) -> Option<Pick> {
     if let Some(name) = &srv.pass.upstream {
         if let Some(up) = rt.upstreams.get(name) {
             let idx = up.select("", &[])?;
-            return up.addr(idx);
+            let addr = up.addr(idx)?;
+            return Some(Pick {
+                addr,
+                guard: Some(ActiveGuard::new(Arc::clone(up), idx)),
+            });
         }
     }
-    srv.pass.addrs.first().copied()
+    srv.pass
+        .addrs
+        .first()
+        .copied()
+        .map(|addr| Pick { addr, guard: None })
+}
+
+/// Chosen upstream for one layer-4 session. The guard keeps the node counted by
+/// `least_conn` until the session ends.
+struct Pick {
+    addr: std::net::SocketAddr,
+    guard: Option<ActiveGuard>,
 }
 
 pub async fn run(rt: Arc<StreamRuntime>) -> anyhow::Result<Vec<tokio::task::JoinHandle<()>>> {
@@ -109,9 +124,11 @@ async fn serve_tcp(
         let rt = Arc::clone(&rt);
         let srv = Arc::clone(&srv);
         tokio::spawn(async move {
-            let Some(addr) = pick_addr(&rt, &srv) else {
+            let Some(pick) = pick(&rt, &srv) else {
                 return;
             };
+            let addr = pick.addr;
+            let _guard = pick.guard;
             let start = std::time::Instant::now();
             let Ok(Ok(mut upstream)) =
                 tokio::time::timeout(srv.connect_timeout, TcpStream::connect(addr)).await
@@ -129,17 +146,9 @@ async fn serve_tcp(
             };
             let mut client = stream;
             let timeout = srv.proxy_timeout.max(Duration::from_secs(1));
-            let mut bytes_received = 0u64;
-            let mut bytes_sent = 0u64;
-            if let Ok(Ok((from_client, from_upstream))) = tokio::time::timeout(
-                timeout,
-                tokio::io::copy_bidirectional(&mut client, &mut upstream),
-            )
-            .await
-            {
-                bytes_received = from_client;
-                bytes_sent = from_upstream;
-            }
+            let (bytes_received, bytes_sent) = copy_idle(&mut client, &mut upstream, timeout)
+                .await
+                .unwrap_or((0, 0));
             let _ = upstream.shutdown().await;
             rt.access_log.log(&StreamLog {
                 protocol: "TCP",
@@ -172,9 +181,11 @@ async fn serve_udp(
             let _ = tx.try_send(data);
             continue;
         }
-        let Some(addr) = pick_addr(&rt, &srv) else {
+        let Some(pick) = pick(&rt, &srv) else {
             continue;
         };
+        let addr = pick.addr;
+        let guard = pick.guard;
         let upstream = match UdpSocket::bind(("0.0.0.0", 0)).await {
             Ok(s) => s,
             Err(_) => continue,
@@ -195,6 +206,7 @@ async fn serve_udp(
         let start = std::time::Instant::now();
         let log_rt = Arc::clone(&rt);
         tokio::spawn(async move {
+            let _guard = guard;
             let mut up_buf = vec![0u8; 65_535];
             let mut bytes_received = initial_len;
             let mut bytes_sent = 0u64;
@@ -234,6 +246,48 @@ async fn serve_udp(
                 session_time: start.elapsed(),
             });
         });
+    }
+}
+
+/// Bidirectional copy that closes the session after `idle` without traffic.
+///
+/// nginx's `proxy_timeout` is a per-read idle timeout, not a cap on the whole
+/// connection, so long-lived but active sessions must not be cut.
+async fn copy_idle(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    idle: Duration,
+) -> std::io::Result<(u64, u64)> {
+    let mut from_client = 0u64;
+    let mut from_upstream = 0u64;
+    let mut cbuf = vec![0u8; 16 * 1024];
+    let mut ubuf = vec![0u8; 16 * 1024];
+    loop {
+        let deadline = tokio::time::sleep(idle);
+        tokio::pin!(deadline);
+        tokio::select! {
+            r = client.read(&mut cbuf) => match r? {
+                0 => {
+                    let _ = upstream.shutdown().await;
+                    return Ok((from_client, from_upstream));
+                }
+                n => {
+                    upstream.write_all(&cbuf[..n]).await?;
+                    from_client += n as u64;
+                }
+            },
+            r = upstream.read(&mut ubuf) => match r? {
+                0 => {
+                    let _ = client.shutdown().await;
+                    return Ok((from_client, from_upstream));
+                }
+                n => {
+                    client.write_all(&ubuf[..n]).await?;
+                    from_upstream += n as u64;
+                }
+            },
+            _ = &mut deadline => return Ok((from_client, from_upstream)),
+        }
     }
 }
 

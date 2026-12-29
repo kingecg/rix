@@ -31,6 +31,8 @@ pub struct ConnInit {
     pub local: SocketAddr,
     pub conn_id: u64,
     pub scheme: &'static str,
+    /// Cleartext listeners marked `http2` accept both HTTP/1.1 and prior-knowledge h2c.
+    pub http2: bool,
     pub config: Arc<ConnConfig>,
 }
 
@@ -61,8 +63,26 @@ pub async fn serve(
             }
         }
         None => {
-            serve_h1(TokioIo::new(stream), state, init).await;
+            // Cleartext: `listen ... http2` enables prior-knowledge h2c while
+            // keeping HTTP/1.1 working on the same port (nginx only does h2
+            // over TLS, so h2c is opt-in via the preface sniff below).
+            if init.http2 && is_h2c_preface(&stream, init.config.header_timeout).await {
+                serve_h2(TokioIo::new(stream), state, init).await;
+            } else {
+                serve_h1(TokioIo::new(stream), state, init).await;
+            }
         }
+    }
+}
+
+/// Peek at the first bytes of a cleartext connection for the HTTP/2 connection
+/// preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
+async fn is_h2c_preface(stream: &TcpStream, timeout: Duration) -> bool {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let mut buf = [0u8; 24];
+    match tokio::time::timeout(timeout, stream.peek(&mut buf)).await {
+        Ok(Ok(n)) => n >= PREFACE.len() && &buf[..PREFACE.len()] == PREFACE,
+        _ => false,
     }
 }
 
@@ -130,7 +150,12 @@ async fn dispatch(
     let on_upgrade = hyper::upgrade::on(&mut req);
     let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
     let (parts, body) = req.into_parts();
+    let version = parts.version;
     let body: RixBody = body.map_err(|e| Box::new(e) as BoxError).boxed();
+    // HTTP-level `client_max_body_size` applies to every request, including
+    // bodies without Content-Length (chunked / HTTP2); locations may only make
+    // it stricter.
+    let body = crate::http::body::limit_body(body, init.config.max_body);
     let rt = state.load_full();
     let input = ReqInput {
         method: parts.method,
@@ -144,7 +169,12 @@ async fn dispatch(
         conn_requests: n,
     };
     let mut resp = handler::handle(rt, input, body, Some(on_upgrade)).await;
-    if init.config.keepalive_requests > 0 && n >= init.config.keepalive_requests {
+    // `Connection` is a hop-by-hop header and forbidden in HTTP/2; there the
+    // stream limit alone decides reuse.
+    if version != http::Version::HTTP_2
+        && init.config.keepalive_requests > 0
+        && n >= init.config.keepalive_requests
+    {
         resp.headers_mut().insert(
             http::header::CONNECTION,
             http::HeaderValue::from_static("close"),
