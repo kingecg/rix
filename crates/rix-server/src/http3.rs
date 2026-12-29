@@ -66,24 +66,14 @@ async fn handle_request(
     let (parts, _) = req.into_parts();
     // Resolve the vhost/location up front so `client_max_body_size` from the
     // server and location blocks also applies to HTTP/3 bodies.
-    let limit = body_limit(&rt, local, &parts);
-    let mut body: Vec<u8> = Vec::new();
-    loop {
-        match stream.recv_data().await {
-            Ok(Some(chunk)) => {
-                use bytes::Buf;
-                let c = chunk.chunk();
-                body.extend_from_slice(c);
-                if limit > 0 && body.len() as u64 > limit {
-                    let resp = crate::http::body::error_page_body(413);
-                    send_response(&mut stream, resp).await;
-                    return;
-                }
-            }
-            Ok(None) => break,
-            Err(_) => return,
-        }
-    }
+    let configured = body_limit(&rt, local, &parts);
+    // HTTP/3 aggregates the body in memory (unlike the streaming h1/h2 path),
+    // so `client_max_body_size 0` (unlimited) still gets a hard buffer cap.
+    let limit = if configured == 0 {
+        H3_BUFFER_LIMIT
+    } else {
+        configured
+    };
     let input = ReqInput {
         method: parts.method,
         uri: parts.uri,
@@ -95,9 +85,38 @@ async fn handle_request(
         conn_id,
         conn_requests,
     };
-    let resp = handler::handle(rt, input, full(body), None).await;
+    let mut body: Vec<u8> = Vec::new();
+    let mut too_large = false;
+    loop {
+        match stream.recv_data().await {
+            Ok(Some(chunk)) => {
+                use bytes::Buf;
+                let c = chunk.chunk();
+                body.extend_from_slice(c);
+                if body.len() as u64 > limit {
+                    too_large = true;
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return,
+        }
+    }
+    // A protocol-level 413 still runs through error_page, filters, plugins
+    // and the access log like every other 413.
+    let resp = if too_large {
+        handler::handle_body_too_large(rt, input).await
+    } else {
+        handler::handle(rt, input, full(body), None).await
+    };
     send_response(&mut stream, resp).await;
 }
+
+/// Upper bound for the in-memory HTTP/3 request body when
+/// `client_max_body_size 0` (unlimited) is configured. h3 buffers the whole
+/// body before dispatch, so an explicit unlimited setting must not translate
+/// into unbounded memory use; h1/h2 keep streaming and are not affected.
+const H3_BUFFER_LIMIT: u64 = 1 << 20;
 
 /// `client_max_body_size` for this request. A matched location inherits server
 /// (and http) settings at config time, so its value wins; otherwise the server

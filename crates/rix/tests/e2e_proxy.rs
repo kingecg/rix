@@ -611,3 +611,71 @@ http {{
     let r = request(port, "POST", "/", &[], &[b'x'; 32]);
     assert_eq!(r.status, 200, "location limit 0 must mean unlimited");
 }
+
+/// Send a chunked POST and return the status line.
+fn raw_chunked_post(port: u16, path: &str, payload: &[u8]) -> String {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let _ = sock.write_all(
+        format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .as_bytes(),
+    );
+    let _ = sock.write_all(format!("{:x}\r\n", payload.len()).as_bytes());
+    let _ = sock.write_all(payload);
+    let _ = sock.write_all(b"\r\n0\r\n\r\n");
+
+    let mut head = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&head)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn rewrite_to_looser_location_relaxes_body_limit() {
+    let b = backend("relax2");
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+        location /strict {{
+            client_max_body_size 8;
+            rewrite ^/strict$ /loose last;
+        }}
+        location /loose {{
+            client_max_body_size 0;
+            proxy_pass http://127.0.0.1:{backend};
+        }}
+    }}
+}}
+"#,
+        backend = b.port
+    );
+    let _srv = Server::start(&[], &conf, port);
+    let status = raw_chunked_post(port, "/strict", &[b'x'; 32]);
+    assert!(
+        status.starts_with("HTTP/1.1 200"),
+        "looser location must relax the limit, got: {status}"
+    );
+}

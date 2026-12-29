@@ -535,7 +535,7 @@ cargo test -p rix --test e2e_tls
 - 监听地址变更需要重启；热重载覆盖 server/location/upstream/日志/限流等运行时配置。
 - 不支持 `fastcgi`、`uwsgi`、`proxy_cache`、动态 upstream API。
 - `if` 仅支持受限形式，用于防盗链等常见场景；块内允许 `return`/`rewrite`/`add_header`/`set`，location 内还允许 `proxy_pass`（命中时覆盖代理目标，不能带 URI 部分）。
-- HTTP/3 请求体在内存中聚合，受 `client_max_body_size` 限制。
+- HTTP/3 请求体在内存中聚合，受 `client_max_body_size` 限制；即使该项配置为 0（不限），内存缓冲仍以 1 MiB 为上限（h1/h2 走流式转发，不受此限）。
 - 限流为进程内计数，未实现跨 worker 共享内存 zone。
 - 插件 ABI 为同步调用，插件内不应执行阻塞 IO。
 - WebSocket 支持 HTTP/1.1 的 `ws://`/`wss://`（含 URI 改写、变量与 upstream 目标）；HTTP/2 的 Extended CONNECT（RFC 8441）未实现，客户端协商到 h2 时 WebSocket 握手会失败，可为该 server 去掉 `listen ... http2` 让其回退 HTTP/1.1。

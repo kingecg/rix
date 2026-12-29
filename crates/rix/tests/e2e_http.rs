@@ -288,6 +288,55 @@ http {{
 }
 
 #[test]
+fn body_limit_413_uses_error_page_filter_and_log() {
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+        root html;
+        client_max_body_size 16;
+        add_header X-Body-Limit yes always;
+        error_page 413 /413.html;
+        location / {{
+            return 200 "ok\n";
+        }}
+        location = /413.html {{
+            internal;
+        }}
+    }}
+}}
+"#
+    );
+    let files = [("html/413.html", "<h1>too big</h1>")];
+    let srv = Server::start(&files, &conf, port);
+
+    // Declared Content-Length over the limit.
+    let r = request(port, "POST", "/", &[], &[b'x'; 64]);
+    assert_eq!(r.status, 413, "error_page keeps the original status");
+    assert!(
+        r.text().contains("too big"),
+        "custom 413 page missing: {}",
+        r.text()
+    );
+    assert_eq!(r.header("x-body-limit"), Some("yes"));
+
+    // A chunked body over the limit takes the same path.
+    let status = raw_chunked_status(port, &[b'a'; 64]);
+    assert!(status.starts_with("HTTP/1.1 413"), "status: {status}");
+
+    wait_until(
+        || srv.log("logs/access.log").matches(" 413 ").count() >= 2,
+        "413 responses in access log",
+    );
+}
+
+#[test]
 fn cleartext_h2c_prior_knowledge() {
     let port = free_port();
     let conf = format!(
@@ -499,4 +548,63 @@ http {{
     let mut frame = [0u8; 9];
     sock.read_exact(&mut frame).expect("server preface");
     assert_eq!(frame[3], 0x04, "first server frame must be SETTINGS");
+}
+
+#[test]
+fn stalled_chunked_body_does_not_hold_the_response() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+        client_max_body_size 1m;
+        location / {{
+            return 200 "ok\n";
+        }}
+    }}
+}}
+"#
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    let _ =
+        sock.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n");
+    // Send one chunk, then stall without the terminating zero chunk.
+    let _ = sock.write_all(b"4\r\nping\r\n");
+    let _ = sock.flush();
+
+    let started = Instant::now();
+    let mut head = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let elapsed = started.elapsed();
+    let text = String::from_utf8_lossy(&head);
+    assert!(text.starts_with("HTTP/1.1 200"), "response: {text}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "response must not wait for the stalled body, took {elapsed:?}"
+    );
 }

@@ -38,6 +38,9 @@ pub struct HttpRuntime {
     pub client: Arc<ProxyClient>,
     pub servers: Vec<Arc<ServerRuntime>>,
     pub loggers: Vec<Arc<AccessLogger>>,
+    /// Context for requests whose local port has no matching server block
+    /// (http-level scope, logger and no locations).
+    pub fallback: Arc<ServerRuntime>,
 }
 
 struct LoggerCache<'a> {
@@ -132,6 +135,24 @@ pub fn build_http_runtime(
         );
     }
 
+    let fallback_logger = cache.get(&http.scope.access_log)?;
+    let fallback = Arc::new(ServerRuntime {
+        conf: Arc::new(ServerConf {
+            id: usize::MAX,
+            listens: Vec::new(),
+            names: Vec::new(),
+            ssl: None,
+            ssl_protocols: Vec::new(),
+            scope: http.scope.clone(),
+            locations: Vec::new(),
+            plugin_directives: Vec::new(),
+            display_name: "http".into(),
+        }),
+        access_log: fallback_logger,
+        locations: Vec::new(),
+        acme: None,
+    });
+
     let loggers: Vec<Arc<AccessLogger>> = cache.map.values().cloned().collect();
     Ok(Arc::new(HttpRuntime {
         types: http.types.clone(),
@@ -147,6 +168,7 @@ pub fn build_http_runtime(
         client: ProxyClient::new()?,
         servers,
         loggers,
+        fallback,
     }))
 }
 

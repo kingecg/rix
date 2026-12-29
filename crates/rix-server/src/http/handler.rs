@@ -42,32 +42,43 @@ pub async fn handle(
     body: RixBody,
     on_upgrade: Option<OnUpgrade>,
 ) -> Response<RixBody> {
-    let mut leftover = Some(body);
-    // ACME HTTP-01 validation is answered before vhost/plugin processing so it
-    // works even while the certificate for the domain is still pending. No
-    // server is selected yet, so the http-level body limit applies.
-    if input.method == Method::GET {
-        if let Some(key_authorization) = crate::acme::challenge_response(input.uri.path()) {
-            let limit = effective_body_limit(&rt, &rt.http.scope);
-            if early_body_too_large(&input.headers, &mut leftover, limit).await {
-                return error_page_body(413);
-            }
-            return super::body::text_response(200, key_authorization, "text/plain");
-        }
-    }
+    handle_inner(rt, input, Some(body), None, false, on_upgrade).await
+}
+
+/// Run the normal response pipeline for a request whose body was already
+/// rejected as too large (for protocols that stop reading early, like HTTP/3).
+pub async fn handle_body_too_large(rt: Arc<HttpRuntime>, input: ReqInput) -> Response<RixBody> {
+    // The limit that rejected the body came from the matched location, so the
+    // 413 is rendered with that location's error_page/add_header as well.
+    handle_inner(rt, input, None, Some(error_page_body(413)), true, None).await
+}
+
+async fn handle_inner(
+    rt: Arc<HttpRuntime>,
+    input: ReqInput,
+    body: Option<RixBody>,
+    pre: Option<Response<RixBody>>,
+    pre_matches_location: bool,
+    on_upgrade: Option<OnUpgrade>,
+) -> Response<RixBody> {
+    let mut leftover = body;
+    // ACME HTTP-01 validation is answered before plugin/location processing so
+    // it works even while the certificate for the domain is still pending.
+    let acme_challenge = if input.method == Method::GET {
+        crate::acme::challenge_response(input.uri.path())
+    } else {
+        None
+    };
     let host = input
         .headers
         .get(http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .unwrap_or_default();
-    let Some(server) = rt.router.select_server(input.local.port(), &host) else {
-        let limit = effective_body_limit(&rt, &rt.http.scope);
-        if early_body_too_large(&input.headers, &mut leftover, limit).await {
-            return error_page_body(413);
-        }
-        return error_page_body(404);
-    };
+    let matched = rt.router.select_server(input.local.port(), &host);
+    // A port without any server block still gets the http-level scope, so its
+    // error_page, filters, plugins and access log also run.
+    let server = matched.clone().unwrap_or_else(|| Arc::clone(&rt.fallback));
     let mut req = ReqState::new(
         server,
         input.method,
@@ -80,32 +91,48 @@ pub async fn handle(
         input.conn_id,
         input.conn_requests,
     );
-
-    apply_maps(&rt, &mut req);
-    let mut applied_limit: Option<u64> = None;
-    let (mut resp, logger) = if let Some(short) = rt.plugins.on_request(&mut req) {
-        // The plugin answers before location matching, so the server scope's
-        // body limit applies to the unread request body.
+    let (mut resp, logger) = if let Some(pre) = pre {
+        serve(
+            &rt,
+            &mut req,
+            &mut leftover,
+            None,
+            Some(pre),
+            pre_matches_location,
+        )
+        .await
+    } else if let Some(key_authorization) = acme_challenge {
         let limit = effective_body_limit(&rt, &req.server.conf.scope);
-        let resp = if early_body_too_large(&req.headers, &mut leftover, limit).await {
+        let pre = if early_body_too_large(&req.headers, &mut leftover, limit).await {
             error_page_body(413)
         } else {
-            super::body::text_response(short.status, short.body, &short.content_type)
+            super::body::text_response(200, key_authorization, "text/plain")
         };
-        (resp, req.server.access_log.clone())
+        serve(&rt, &mut req, &mut leftover, on_upgrade, Some(pre), false).await
+    } else if matched.is_none() {
+        let limit = effective_body_limit(&rt, &req.server.conf.scope);
+        let pre = if early_body_too_large(&req.headers, &mut leftover, limit).await {
+            error_page_body(413)
+        } else {
+            error_page_body(404)
+        };
+        serve(&rt, &mut req, &mut leftover, on_upgrade, Some(pre), false).await
     } else {
-        serve(&rt, &mut req, &mut leftover, &mut applied_limit, on_upgrade).await
-    };
-
-    // Handlers that do not read the request body (static files, `return`, ...)
-    // still have to reject oversized streaming bodies with 413. `serve` has
-    // already checked `Content-Length`; only a body without a length is read,
-    // so a slow upload with a declared length cannot delay the response.
-    if let Some(limit) = applied_limit {
-        if read_oversize(&req.headers, leftover.take(), limit).await {
-            resp = error_page_body(413);
+        apply_maps(&rt, &mut req);
+        if let Some(short) = rt.plugins.on_request(&mut req) {
+            // The plugin answers before location matching, so the server scope's
+            // body limit applies to the unread request body.
+            let limit = effective_body_limit(&rt, &req.server.conf.scope);
+            let pre = if early_body_too_large(&req.headers, &mut leftover, limit).await {
+                error_page_body(413)
+            } else {
+                super::body::text_response(short.status, short.body, &short.content_type)
+            };
+            serve(&rt, &mut req, &mut leftover, on_upgrade, Some(pre), false).await
+        } else {
+            serve(&rt, &mut req, &mut leftover, on_upgrade, None, false).await
         }
-    }
+    };
 
     rt.plugins.on_response(&mut req, &mut resp);
     req.status = resp.status().as_u16();
@@ -147,8 +174,9 @@ async fn serve(
     rt: &Arc<HttpRuntime>,
     req: &mut ReqState,
     body: &mut Option<RixBody>,
-    applied_limit: &mut Option<u64>,
     on_upgrade: Option<OnUpgrade>,
+    mut pending: Option<Response<RixBody>>,
+    pending_matches_location: bool,
 ) -> (Response<RixBody>, Arc<rix_log::AccessLogger>) {
     let mut on_upgrade = on_upgrade;
     let mut uri = req.uri.clone();
@@ -159,213 +187,272 @@ async fn serve(
     let mut logger = req.server.access_log.clone();
     let mut guards: Vec<security::ConnGuard> = Vec::new();
     let mut server_rewritten = false;
+    // The request body is wrapped once, with a limit that each location match
+    // may tighten or relax (nginx applies the limit of the location that reads
+    // the body, and an internal redirect can move to a looser one).
+    let mut limit_handle: Option<super::body::LimitHandle> = None;
 
-    loop {
+    'serve: loop {
         hops += 1;
         if hops > 12 {
             return (error_page_body(500), logger);
         }
         let server = Arc::clone(&req.server);
-        let m = rt.router.match_location(&server, uri.path());
-        if m.internal && !internal {
-            return (error_page_body(404), logger);
-        }
-        if let Some(loc) = m.location {
-            logger = loc.access_log.clone();
-        }
-        let scope = m.scope;
-        // An internal redirect re-matches the location, so a proxy target
-        // chosen by a previous location's `if` must not leak into this one.
-        req.if_proxy_pass = None;
+        let scope: &ScopeConf;
+        let mut resp: Response<RixBody>;
+        if let Some(r) = pending.take() {
+            // A response produced before location matching (plugin short
+            // response, ACME challenge, unknown server, protocol-level 413).
+            // It still goes through error_page and filters. A protocol-level
+            // 413 was produced from the matched location's limit, so it is
+            // rendered with that location's scope as well.
+            if pending_matches_location {
+                let m = rt.router.match_location(&server, uri.path());
+                if m.internal && !internal {
+                    return (error_page_body(404), logger);
+                }
+                if let Some(loc) = m.location {
+                    logger = loc.access_log.clone();
+                }
+                scope = m.scope;
+            } else {
+                scope = &server.conf.scope;
+            }
+            resp = r;
+        } else {
+            let m = rt.router.match_location(&server, uri.path());
+            if m.internal && !internal {
+                return (error_page_body(404), logger);
+            }
+            if let Some(loc) = m.location {
+                logger = loc.access_log.clone();
+            }
+            scope = m.scope;
+            // An internal redirect re-matches the location, so a proxy target
+            // chosen by a previous location's `if` must not leak into this one.
+            req.if_proxy_pass = None;
 
-        // Request body size is rejected before any rewrite/handler phase runs,
-        // mirroring nginx's request-header processing. The effective limit is
-        // the scope's own setting (locations inherit server and http values at
-        // config time) with the http-level default as fallback; a body without
-        // `Content-Length` (chunked / HTTP2) is wrapped so the limit also
-        // applies while streaming. An internal redirect to a stricter location
-        // wraps again with the tighter limit.
-        let limit = effective_body_limit(rt, scope);
-        if limit > 0 {
-            if let Some(cl) = req
-                .header_str("content-length")
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                if cl > limit {
-                    return (error_page_body(413), logger);
+            resp = 'handle: {
+                // Request body size is rejected before any rewrite/handler phase
+                // runs, mirroring nginx's request-header processing. The
+                // effective limit is the scope's own setting (locations inherit
+                // server and http values at config time) with the http-level
+                // default as fallback; a body without `Content-Length`
+                // (chunked / HTTP2) is wrapped so the limit also applies while
+                // streaming. An internal redirect to a stricter location wraps
+                // again with the tighter limit.
+                // An internal error_page redirect re-runs location matching but
+                // must not reject the request again for its body size.
+                let limit = effective_body_limit(rt, scope);
+                if !in_error_page {
+                    if limit > 0 {
+                        if let Some(cl) = req
+                            .header_str("content-length")
+                            .and_then(|v| v.parse::<u64>().ok())
+                        {
+                            if cl > limit {
+                                break 'handle error_page_body(413);
+                            }
+                        }
+                    }
+                    match &limit_handle {
+                        // Internal redirect to a looser or stricter location:
+                        // the single wrapper follows the current scope.
+                        Some(handle) => handle.set(limit),
+                        None => {
+                            if let Some(b) = body.take() {
+                                let (b, handle) = super::body::limit_body_shared(b, limit);
+                                *body = Some(b);
+                                limit_handle = Some(handle);
+                            }
+                        }
+                    }
                 }
-            }
-            // `Option::is_none_or` would need Rust 1.82; MSRV is 1.80.
-            #[allow(clippy::unnecessary_map_or)]
-            if applied_limit.map_or(true, |applied| limit < applied) {
-                *applied_limit = Some(limit);
-                if let Some(b) = body.take() {
-                    *body = Some(super::body::limit_body(b, limit));
-                }
-            }
-        }
 
-        // Server-level rewrite phase runs once.
-        if !server_rewritten {
-            server_rewritten = true;
-            let sscope = &server.conf.scope;
-            if let Some(refconf) = &sscope.valid_referers {
-                if !referer_ok(refconf, req) {
-                    req.invalid_referer = true;
+                // Server-level rewrite phase runs once.
+                if !server_rewritten {
+                    server_rewritten = true;
+                    let sscope = &server.conf.scope;
+                    if let Some(refconf) = &sscope.valid_referers {
+                        if !referer_ok(refconf, req) {
+                            req.invalid_referer = true;
+                        }
+                    }
+                    let before = uri.clone();
+                    if let Some(resp) = apply_ifs(req, sscope) {
+                        break 'handle resp;
+                    }
+                    if req.uri != before {
+                        uri = req.uri.clone();
+                        continue 'serve;
+                    }
+                    let mut srv_uri = uri.clone();
+                    match apply_rewrites(req, sscope, &mut srv_uri) {
+                        RwOutcome::Done => {
+                            if srv_uri != uri {
+                                uri = srv_uri;
+                                req.uri = uri.clone();
+                                internal = true;
+                                continue 'serve;
+                            }
+                        }
+                        RwOutcome::Last => {
+                            uri = srv_uri;
+                            req.uri = uri.clone();
+                            internal = true;
+                            continue 'serve;
+                        }
+                        RwOutcome::Respond(r) => break 'handle r,
+                    }
                 }
-            }
-            let before = uri.clone();
-            if let Some(resp) = apply_ifs(req, sscope) {
-                return (resp, logger);
-            }
-            if req.uri != before {
-                uri = req.uri.clone();
-                continue;
-            }
-            let mut srv_uri = uri.clone();
-            match apply_rewrites(req, sscope, &mut srv_uri) {
-                RwOutcome::Done => {
-                    if srv_uri != uri {
-                        uri = srv_uri;
+
+                // Referer is evaluated before `if` so `if ($invalid_referer)` works.
+                if let Some(refconf) = &scope.valid_referers {
+                    if !referer_ok(refconf, req) {
+                        req.invalid_referer = true;
+                    }
+                }
+                let before = uri.clone();
+                if let Some(resp) = apply_ifs(req, scope) {
+                    break 'handle resp;
+                }
+                if req.uri != before {
+                    uri = req.uri.clone();
+                    internal = true;
+                    continue 'serve;
+                }
+                if let Some(r) = &scope.returns {
+                    break 'handle build_return(r, req);
+                }
+                let mut new_uri = uri.clone();
+                match apply_rewrites(req, scope, &mut new_uri) {
+                    RwOutcome::Done => {
+                        if new_uri != uri {
+                            uri = new_uri;
+                            req.uri = uri.clone();
+                        }
+                    }
+                    RwOutcome::Last => {
+                        uri = new_uri;
                         req.uri = uri.clone();
                         internal = true;
-                        continue;
+                        continue 'serve;
+                    }
+                    RwOutcome::Respond(r) => break 'handle r,
+                }
+
+                // ------------------------------------------------------ access
+                if !security::access_allowed(&scope.access, req.peer.ip()) {
+                    break 'handle error_page_body(403);
+                }
+                if let Some(auth) = &scope.auth_basic {
+                    if auth.file.as_os_str().is_empty() {
+                        // Misconfigured auth is treated as disabled.
+                    } else if !check_basic_auth(rt, req, &auth.file) {
+                        break 'handle unauthorized(&auth.realm);
                     }
                 }
-                RwOutcome::Last => {
-                    uri = srv_uri;
-                    req.uri = uri.clone();
-                    internal = true;
-                    continue;
-                }
-                RwOutcome::Respond(r) => return (r, logger),
-            }
-        }
-
-        // Referer is evaluated before `if` so `if ($invalid_referer)` works.
-        if let Some(refconf) = &scope.valid_referers {
-            if !referer_ok(refconf, req) {
-                req.invalid_referer = true;
-            }
-        }
-        let before = uri.clone();
-        if let Some(resp) = apply_ifs(req, scope) {
-            return (resp, logger);
-        }
-        if req.uri != before {
-            uri = req.uri.clone();
-            internal = true;
-            continue;
-        }
-        if let Some(r) = &scope.returns {
-            return (build_return(r, req), logger);
-        }
-        let mut new_uri = uri.clone();
-        match apply_rewrites(req, scope, &mut new_uri) {
-            RwOutcome::Done => {
-                if new_uri != uri {
-                    uri = new_uri;
-                    req.uri = uri.clone();
-                }
-            }
-            RwOutcome::Last => {
-                uri = new_uri;
-                req.uri = uri.clone();
-                internal = true;
-                continue;
-            }
-            RwOutcome::Respond(r) => return (r, logger),
-        }
-
-        // ---------------------------------------------------------- access
-        if !security::access_allowed(&scope.access, req.peer.ip()) {
-            return (error_page_body(403), logger);
-        }
-        if let Some(auth) = &scope.auth_basic {
-            if auth.file.as_os_str().is_empty() {
-                // Misconfigured auth is treated as disabled.
-            } else if !check_basic_auth(rt, req, &auth.file) {
-                return (unauthorized(&auth.realm), logger);
-            }
-        }
-        for lr in &scope.limit_reqs {
-            if let Some(limiter) = rt.rate_limiters.get(&lr.zone) {
-                let key = expand(&limiter.key, req);
-                if !limiter.limiter.check(&key, lr.burst) {
-                    return (error_page_body(503), logger);
-                }
-            }
-        }
-        for lc in &scope.limit_conns {
-            if let Some(limiter) = rt.conn_limiters.get(&lc.zone) {
-                let key = expand(&limiter.key, req);
-                match limiter.limiter.acquire(key, lc.limit) {
-                    Some(g) => guards.push(g),
-                    None => return (error_page_body(503), logger),
-                }
-            }
-        }
-
-        // --------------------------------------------------------- content
-        let pass = req
-            .if_proxy_pass
-            .clone()
-            .or_else(|| scope.proxy.pass.clone());
-        let mut resp = if let Some(pass) = pass {
-            proxy::proxy(
-                rt,
-                req,
-                body.take().unwrap_or_else(empty),
-                on_upgrade.take(),
-                &pass,
-                scope,
-                &m.prefix,
-                &m.matcher,
-            )
-            .await
-        } else if let Some(tf) = &scope.try_files {
-            match static_file::try_files(req, scope, &m.prefix, &tf.items).await {
-                static_file::TryFilesResult::File(path) => match tokio::fs::metadata(&path).await {
-                    Ok(meta) => {
-                        static_file::serve_file(req, &path, &meta, &rt.types, &rt.default_type)
-                            .await
+                for lr in &scope.limit_reqs {
+                    if let Some(limiter) = rt.rate_limiters.get(&lr.zone) {
+                        let key = expand(&limiter.key, req);
+                        if !limiter.limiter.check(&key, lr.burst) {
+                            break 'handle error_page_body(503);
+                        }
                     }
-                    Err(_) => error_page_body(404),
-                },
-                static_file::TryFilesResult::Dir(path) => {
-                    static_file::serve_dir(
+                }
+                for lc in &scope.limit_conns {
+                    if let Some(limiter) = rt.conn_limiters.get(&lc.zone) {
+                        let key = expand(&limiter.key, req);
+                        match limiter.limiter.acquire(key, lc.limit) {
+                            Some(g) => guards.push(g),
+                            None => break 'handle error_page_body(503),
+                        }
+                    }
+                }
+
+                // ----------------------------------------------------- content
+                let pass = req
+                    .if_proxy_pass
+                    .clone()
+                    .or_else(|| scope.proxy.pass.clone());
+                if let Some(pass) = pass {
+                    proxy::proxy(
+                        rt,
                         req,
-                        req.uri.path(),
-                        &path,
+                        body.take().unwrap_or_else(empty),
+                        on_upgrade.take(),
+                        &pass,
+                        scope,
+                        &m.prefix,
+                        &m.matcher,
+                    )
+                    .await
+                } else if let Some(tf) = &scope.try_files {
+                    match static_file::try_files(req, scope, &m.prefix, &tf.items).await {
+                        static_file::TryFilesResult::File(path) => {
+                            match tokio::fs::metadata(&path).await {
+                                Ok(meta) => {
+                                    static_file::serve_file(
+                                        req,
+                                        &path,
+                                        &meta,
+                                        &rt.types,
+                                        &rt.default_type,
+                                    )
+                                    .await
+                                }
+                                Err(_) => error_page_body(404),
+                            }
+                        }
+                        static_file::TryFilesResult::Dir(path) => {
+                            static_file::serve_dir(
+                                req,
+                                req.uri.path(),
+                                &path,
+                                scope,
+                                &rt.types,
+                                &rt.default_type,
+                            )
+                            .await
+                        }
+                        static_file::TryFilesResult::Redirect(target) => {
+                            let Some(new_uri) = build_uri(&target, req) else {
+                                break 'handle error_page_body(500);
+                            };
+                            uri = new_uri;
+                            req.uri = uri.clone();
+                            internal = true;
+                            continue 'serve;
+                        }
+                        static_file::TryFilesResult::Status(code) => error_page_body(code),
+                        static_file::TryFilesResult::None => error_page_body(404),
+                    }
+                } else {
+                    static_file::serve(
+                        req,
                         scope,
                         &rt.types,
                         &rt.default_type,
+                        &m.prefix,
+                        &m.matcher,
                     )
                     .await
                 }
-                static_file::TryFilesResult::Redirect(target) => {
-                    let Some(new_uri) = build_uri(&target, req) else {
-                        return (error_page_body(500), logger);
-                    };
-                    uri = new_uri;
-                    req.uri = uri.clone();
-                    internal = true;
-                    continue;
-                }
-                static_file::TryFilesResult::Status(code) => error_page_body(code),
-                static_file::TryFilesResult::None => error_page_body(404),
+            };
+        }
+
+        // Handlers that do not read the request body (static files, `return`,
+        // ...) still have to reject oversized streaming bodies with 413. The
+        // probe reads only what is already buffered/arriving: if the upload is
+        // still in flight the response goes out immediately and the rest of the
+        // body is drained in the background, so a slow client cannot delay it.
+        if limit_handle.is_some() && body.is_some() {
+            match inspect_body(&req.headers, body.take(), BODY_LIMIT_PROBE).await {
+                BodyCheck::Oversize => resp = error_page_body(413),
+                BodyCheck::Pending(rest) => spawn_body_drain(rest),
+                BodyCheck::Clean => {}
             }
-        } else {
-            static_file::serve(
-                req,
-                scope,
-                &rt.types,
-                &rt.default_type,
-                &m.prefix,
-                &m.matcher,
-            )
-            .await
-        };
+        }
 
         // ------------------------------------------------------ error_page
         let status = resp.status().as_u16();
@@ -391,7 +478,7 @@ async fn serve(
                     req.uri = uri.clone();
                     internal = true;
                     in_error_page = true;
-                    continue;
+                    continue 'serve;
                 }
             }
         }
@@ -524,46 +611,96 @@ fn declared_content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// How long the 413 probe waits for a body without `Content-Length` before
+/// letting the response go out; the rest of the body is then drained in the
+/// background so a slow upload cannot delay the response.
+const BODY_LIMIT_PROBE: std::time::Duration = std::time::Duration::from_millis(500);
+
+enum BodyCheck {
+    Clean,
+    Oversize,
+    /// The body is still arriving; the remainder must be drained later.
+    Pending(RixBody),
+}
+
 /// Reject an oversized request body for a response produced without a handler
 /// reading the body (ACME challenge, unknown virtual host, plugin short
 /// response).
 ///
 /// A declared `Content-Length` decides immediately, so a slow upload never
 /// delays the response. Only a body without a length (chunked / HTTP/2) is
-/// read to detect an oversized stream.
-async fn early_body_too_large(
-    headers: &HeaderMap,
-    body: &mut Option<RixBody>,
-    limit: u64,
-) -> bool {
+/// probed, and only for a short window; anything still in flight is drained in
+/// the background instead of blocking the response.
+async fn early_body_too_large(headers: &HeaderMap, body: &mut Option<RixBody>, limit: u64) -> bool {
     if limit == 0 {
         return false;
     }
     if let Some(cl) = declared_content_length(headers) {
         return cl > limit;
     }
-    read_oversize(headers, body.take(), limit).await
-}
-
-/// Read an unread request body until it ends or exceeds `limit`.
-///
-/// Bodies with a declared `Content-Length` are not read: the header already
-/// decided their size, and waiting for a slow upload would delay the response.
-/// The read is bounded by [`BODY_DRAIN_TIMEOUT`]; on timeout or a transport
-/// error the body seen so far was within the limit and the response goes out
-/// unchanged.
-async fn read_oversize(headers: &HeaderMap, body: Option<RixBody>, limit: u64) -> bool {
-    if limit == 0 || declared_content_length(headers).is_some() {
-        return false;
-    }
-    let Some(body) = body else {
+    let Some(b) = body.take() else {
         return false;
     };
-    let limited = super::body::limit_body(body, limit);
-    match tokio::time::timeout(BODY_DRAIN_TIMEOUT, limited.collect()).await {
-        Ok(Err(e)) => super::body::is_body_too_large(&*e),
-        _ => false,
+    let wrapped = super::body::limit_body(b, limit);
+    match inspect_body(headers, Some(wrapped), BODY_LIMIT_PROBE).await {
+        BodyCheck::Oversize => true,
+        BodyCheck::Pending(rest) => {
+            spawn_body_drain(rest);
+            false
+        }
+        BodyCheck::Clean => false,
     }
+}
+
+/// Read the unread request body only while it keeps arriving and the probe
+/// deadline holds. Bodies with a declared `Content-Length` are not read: the
+/// header already decided their size.
+async fn inspect_body(
+    headers: &HeaderMap,
+    body: Option<RixBody>,
+    probe: std::time::Duration,
+) -> BodyCheck {
+    if declared_content_length(headers).is_some() {
+        return BodyCheck::Clean;
+    }
+    let Some(mut body) = body else {
+        return BodyCheck::Clean;
+    };
+    let deadline = tokio::time::Instant::now() + probe;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return BodyCheck::Pending(body);
+        }
+        match tokio::time::timeout(remaining, body.frame()).await {
+            Err(_) => return BodyCheck::Pending(body),
+            Ok(None) => return BodyCheck::Clean,
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => {
+                return if super::body::is_body_too_large(&*e) {
+                    BodyCheck::Oversize
+                } else {
+                    BodyCheck::Clean
+                };
+            }
+        }
+    }
+}
+
+/// Consume an unread body in the background so a keep-alive connection is not
+/// stalled by data the handler ignored.
+fn spawn_body_drain(body: RixBody) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(BODY_DRAIN_TIMEOUT, async move {
+            let mut body = body;
+            while let Some(frame) = body.frame().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    });
 }
 
 /// `client_max_body_size` in effect for this scope. Location/server values win
@@ -666,10 +803,16 @@ mod tests {
     const LIMIT: u64 = 16;
 
     fn runtime(port: u16) -> Arc<HttpRuntime> {
-        let scope = ScopeConf {
-            client_max_body_size: Some(LIMIT),
-            ..Default::default()
-        };
+        runtime_with(
+            port,
+            ScopeConf {
+                client_max_body_size: Some(LIMIT),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn runtime_with(port: u16, scope: ScopeConf) -> Arc<HttpRuntime> {
         let server = ServerConf {
             id: 0,
             listens: vec![ListenConf {
@@ -686,16 +829,13 @@ mod tests {
             names: vec![ServerName::Exact("example.com".into())],
             ssl: None,
             ssl_protocols: vec![],
-            scope,
+            scope: scope.clone(),
             locations: vec![],
             plugin_directives: vec![],
             display_name: "example.com".into(),
         };
         let http = HttpConf {
-            scope: rix_core::config::ScopeConf {
-                client_max_body_size: Some(LIMIT),
-                ..Default::default()
-            },
+            scope: scope.clone(),
             servers: vec![Arc::new(server)],
             upstreams: Default::default(),
             log_formats: Default::default(),
@@ -775,6 +915,65 @@ mod tests {
             413
         );
         crate::acme::clear_test_challenge("tok413");
+    }
+
+    #[tokio::test]
+    async fn early_413_goes_through_error_page_and_filter() {
+        use rix_core::config::{ErrorPageConf, HeaderOp};
+        crate::acme::set_test_challenge("tok413ep", "tok413ep.thumb");
+        let rt = runtime_with(
+            9103,
+            ScopeConf {
+                client_max_body_size: Some(LIMIT),
+                error_pages: vec![ErrorPageConf {
+                    codes: vec![413],
+                    target: "http://example.com/too-large".into(),
+                    override_status: None,
+                }],
+                add_headers: vec![HeaderOp {
+                    name: "X-Filtered".into(),
+                    value: "yes".into(),
+                    always: true,
+                }],
+                ..Default::default()
+            },
+        );
+
+        // ACME challenge path.
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("64"));
+        let resp = handle(
+            Arc::clone(&rt),
+            input(
+                9103,
+                Method::GET,
+                "/.well-known/acme-challenge/tok413ep",
+                headers,
+            ),
+            super::super::body::full(vec![b'x'; 64]),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 302);
+        assert_eq!(
+            resp.headers().get(LOCATION).unwrap(),
+            "http://example.com/too-large"
+        );
+        assert_eq!(resp.headers().get("x-filtered").unwrap(), "yes");
+
+        // Unknown-server path uses the http-level scope (fallback server).
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("64"));
+        let resp = handle(
+            Arc::clone(&rt),
+            input(9199, Method::POST, "/", headers),
+            super::super::body::full(vec![b'x'; 64]),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 302);
+        assert_eq!(resp.headers().get("x-filtered").unwrap(), "yes");
+        crate::acme::clear_test_challenge("tok413ep");
     }
 
     #[tokio::test]

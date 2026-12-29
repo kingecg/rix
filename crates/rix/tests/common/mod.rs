@@ -19,10 +19,25 @@ pub fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_rix"))
 }
 
-/// Reserve a port by binding to port 0 and releasing it again.
+/// Reserve a port for a test server.
+///
+/// Binding port 0 and immediately releasing it races with other parallel tests
+/// (the same port can be handed out twice), which shows up as random failures
+/// once many tests run at once. Allocate from a per-process window instead and
+/// verify the port is free before returning it.
 pub fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().port()
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let base = 21_000 + (std::process::id() as usize % 3_000);
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = if port > 60_000 { 21_000 } else { port };
+        let Ok(port) = u16::try_from(port) else {
+            continue;
+        };
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 pub struct Server {

@@ -478,5 +478,5 @@ server { listen 443 ssl; server_name example.com; autossl 30; }
 2. 不支持 `fastcgi`/`uwsgi`/`proxy_cache`/`resolver` 动态解析；
 3. `if` 仅支持受限形式（见 5 节），不支持任意脚本；
 4. `proxy_buffering` 默认流式，开启缓冲语义受限；
-5. HTTP/3 请求体在内存聚合（上限受 `client_max_body_size` 约束）；
+5. HTTP/3 请求体在内存聚合（上限受 `client_max_body_size` 约束；即使显式配置为 0（不限），内存缓冲仍以 1 MiB 为上限，超出返回 413，因为 h3 不像 h1/h2 那样流式转发）；
 6. 插件 ABI 为同步调用，插件内不得执行阻塞 IO（文档约束），后续版本提供异步回调。

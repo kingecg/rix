@@ -6,6 +6,8 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -136,6 +138,80 @@ pub fn limit_body(body: RixBody, limit: u64) -> RixBody {
         inner: body,
         remaining: limit,
     })
+}
+
+/// Handle used to change the limit of a [`limit_body_shared`] wrapper in place.
+///
+/// An internal redirect can move a request to a location with a stricter *or*
+/// looser `client_max_body_size`; because the wrapper is installed once, the
+/// effective limit is read on every frame from this shared value.
+#[derive(Clone)]
+pub struct LimitHandle {
+    limit: Arc<AtomicU64>,
+}
+
+impl LimitHandle {
+    pub fn set(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> u64 {
+        self.limit.load(Ordering::Relaxed)
+    }
+}
+
+struct SharedLimitedBody {
+    inner: RixBody,
+    limit: Arc<AtomicU64>,
+    seen: u64,
+}
+
+impl http_body::Body for SharedLimitedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    this.seen += data.len() as u64;
+                    let limit = this.limit.load(Ordering::Relaxed);
+                    if limit != 0 && this.seen > limit {
+                        return Poll::Ready(Some(Err(Box::new(BodyTooLarge))));
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Wrap a body with a limit that can be adjusted later via the returned handle.
+/// Wrapping always happens (even for `limit == 0`, i.e. unlimited) so a later
+/// stricter location can tighten it without replacing the body.
+pub fn limit_body_shared(body: RixBody, limit: u64) -> (RixBody, LimitHandle) {
+    let shared = Arc::new(AtomicU64::new(limit));
+    (
+        BoxBody::new(SharedLimitedBody {
+            inner: body,
+            limit: Arc::clone(&shared),
+            seen: 0,
+        }),
+        LimitHandle { limit: shared },
+    )
 }
 
 /// Body wrapper that counts data bytes and invokes a callback once the body is

@@ -99,8 +99,14 @@ http {{
         listen 127.0.0.1:{port};
         root html;
         client_max_body_size 16;
+        add_header X-Body-Limit yes always;
+        error_page 413 /413.html;
         location / {{
             try_files $uri $uri/ =404;
+        }}
+        location = /413.html {{
+            internal;
+            return 200 "too big\n";
         }}
     }}
 }}
@@ -124,7 +130,17 @@ http {{
     let r = request(port, "POST", "/hello", &[], b"hi");
     assert_eq!(r.status, 200, "body: {}", r.text());
     let r = request(port, "POST", "/hello", &[], &[b'x'; 64]);
-    assert_eq!(r.status, 413);
+    assert_eq!(r.status, 413, "error_page keeps the 413 status");
+    assert_eq!(r.text(), "too big\n");
+    assert_eq!(r.header("x-body-limit"), Some("yes"));
+    wait_until(
+        || {
+            srv.log("logs/access.log")
+                .lines()
+                .any(|l| l.contains("POST /hello") && l.contains(" 413 "))
+        },
+        "plugin 413 in access log",
+    );
 
     // `-t` loads modules, so deployment mistakes fail validation.
     let status = std::process::Command::new(bin())
