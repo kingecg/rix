@@ -338,3 +338,104 @@ http {{
     });
     assert_eq!(status, 200);
 }
+
+/// Send a raw chunked POST and return the status line.
+fn raw_chunked_status(port: u16, payload: &[u8]) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("timeout");
+    let _ =
+        sock.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n");
+    let _ = sock.write_all(format!("{:x}\r\n", payload.len()).as_bytes());
+    let _ = sock.write_all(payload);
+    let _ = sock.write_all(b"\r\n0\r\n\r\n");
+
+    let mut head = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&head)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn chunked_body_over_limit_on_non_proxy_route() {
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port};
+        client_max_body_size 16;
+        location / {{
+            return 200 "ok\n";
+        }}
+    }}
+}}
+"#
+    );
+    let _srv = Server::start(&[], &conf, port);
+    // Handlers that never read the body must still reject it with 413.
+    assert_eq!(
+        raw_chunked_status(port, &[b'a'; 32]),
+        "HTTP/1.1 413 Payload Too Large"
+    );
+}
+
+#[test]
+fn h2c_preface_split_across_segments() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 64; }}
+
+http {{
+    server {{
+        listen 127.0.0.1:{port} http2;
+        location / {{
+            return 200 "ok\n";
+        }}
+    }}
+}}
+"#
+    );
+    let _srv = Server::start(&[], &conf, port);
+
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("timeout");
+    // Deliver the 24-byte preface in two segments.
+    sock.write_all(b"PRI * HTTP").expect("write");
+    sock.flush().expect("flush");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    sock.write_all(b"/2.0\r\n\r\nSM\r\n\r\n").expect("write");
+
+    let mut frame = [0u8; 9];
+    sock.read_exact(&mut frame).expect("server preface");
+    assert_eq!(frame[3], 0x04, "first server frame must be SETTINGS");
+}

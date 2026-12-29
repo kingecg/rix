@@ -22,7 +22,6 @@ pub struct ConnConfig {
     pub header_timeout: Duration,
     pub keepalive_requests: u64,
     pub http2_streams: u32,
-    pub max_body: u64,
 }
 
 #[derive(Clone)]
@@ -75,14 +74,36 @@ pub async fn serve(
     }
 }
 
-/// Peek at the first bytes of a cleartext connection for the HTTP/2 connection
+/// Peek at the start of a cleartext connection for the HTTP/2 connection
 /// preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
+///
+/// The preface may arrive split across TCP segments, so this loops until
+/// enough bytes are visible or the header timeout expires; a mismatch fails
+/// immediately so HTTP/1.1 clients (and idle connections that never send the
+/// preface) fall through as before.
 async fn is_h2c_preface(stream: &TcpStream, timeout: Duration) -> bool {
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = [0u8; 24];
-    match tokio::time::timeout(timeout, stream.peek(&mut buf)).await {
-        Ok(Ok(n)) => n >= PREFACE.len() && &buf[..PREFACE.len()] == PREFACE,
-        _ => false,
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(remaining, stream.peek(&mut buf)).await {
+            Ok(Ok(n)) => {
+                let n = n.min(PREFACE.len());
+                if buf[..n] != PREFACE[..n] {
+                    return false;
+                }
+                if n == PREFACE.len() {
+                    return true;
+                }
+                // Partial prefix: wait for the rest without consuming bytes.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -152,10 +173,6 @@ async fn dispatch(
     let (parts, body) = req.into_parts();
     let version = parts.version;
     let body: RixBody = body.map_err(|e| Box::new(e) as BoxError).boxed();
-    // HTTP-level `client_max_body_size` applies to every request, including
-    // bodies without Content-Length (chunked / HTTP2); locations may only make
-    // it stricter.
-    let body = crate::http::body::limit_body(body, init.config.max_body);
     let rt = state.load_full();
     let input = ReqInput {
         method: parts.method,

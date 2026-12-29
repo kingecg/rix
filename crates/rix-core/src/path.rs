@@ -34,10 +34,12 @@ pub fn normalize_path(p: &str) -> Option<NormalizedPath> {
 }
 
 fn normalize_with(p: &str, is_sep: impl Fn(char) -> bool) -> Option<NormalizedPath> {
-    if !p.starts_with('/') && !p.starts_with('\\') {
+    // Absolute paths only: the separator set is platform specific, so `\a` is
+    // absolute on Windows but a plain file name on Unix.
+    if !p.chars().next().is_some_and(&is_sep) {
         return None;
     }
-    let trailing_slash = p.ends_with('/') || p.ends_with('\\');
+    let trailing_slash = p.chars().next_back().is_some_and(&is_sep);
     let mut segments: Vec<&str> = Vec::new();
     for seg in p.split(is_sep) {
         match seg {
@@ -133,8 +135,10 @@ mod tests {
         assert!(normalize_with("/a\\..\\..\\x", win).is_none());
         assert_eq!(normalize_with("/a\\b/c", win).unwrap().path, "/a/b/c");
         assert!(normalize_with("\\a", win).is_some());
-        // On Unix a backslash is an ordinary file-name character.
+        // On Unix a leading backslash is an ordinary file-name character, and
+        // the path is not absolute, so it must be rejected.
         let unix = |c: char| c == '/';
+        assert!(normalize_with("\\a", unix).is_none());
         assert!(normalize_with("/a\\..\\..\\x", unix).is_some());
     }
 

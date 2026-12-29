@@ -57,7 +57,6 @@ fn conn_config(http: &HttpRuntime) -> Arc<ConnConfig> {
             .unwrap_or_else(|| Duration::from_secs(60)),
         keepalive_requests: s.keepalive_requests.unwrap_or(1000),
         http2_streams: http.http.http2_max_concurrent_streams,
-        max_body: s.client_max_body_size.unwrap_or(1 << 20),
     })
 }
 

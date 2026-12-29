@@ -99,8 +99,10 @@ async fn handle_request(
     send_response(&mut stream, resp).await;
 }
 
-/// `client_max_body_size` for this request: location beats server beats http,
-/// `0` meaning unlimited.
+/// `client_max_body_size` for this request. A matched location inherits server
+/// (and http) settings at config time, so its value wins; otherwise the server
+/// scope (matched when no location applies) or the http-level default is used.
+/// `0` means unlimited.
 fn body_limit(rt: &HttpRuntime, local: std::net::SocketAddr, parts: &http::request::Parts) -> u64 {
     let host = parts
         .headers

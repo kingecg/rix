@@ -146,9 +146,7 @@ async fn serve_tcp(
             };
             let mut client = stream;
             let timeout = srv.proxy_timeout.max(Duration::from_secs(1));
-            let (bytes_received, bytes_sent) = copy_idle(&mut client, &mut upstream, timeout)
-                .await
-                .unwrap_or((0, 0));
+            let (bytes_received, bytes_sent) = copy_idle(&mut client, &mut upstream, timeout).await;
             let _ = upstream.shutdown().await;
             rt.access_log.log(&StreamLog {
                 protocol: "TCP",
@@ -252,43 +250,40 @@ async fn serve_udp(
 /// Bidirectional copy that closes the session after `idle` without traffic.
 ///
 /// nginx's `proxy_timeout` is a per-read idle timeout, not a cap on the whole
-/// connection, so long-lived but active sessions must not be cut.
-async fn copy_idle(
-    client: &mut TcpStream,
-    upstream: &mut TcpStream,
-    idle: Duration,
-) -> std::io::Result<(u64, u64)> {
-    let mut from_client = 0u64;
-    let mut from_upstream = 0u64;
-    let mut cbuf = vec![0u8; 16 * 1024];
-    let mut ubuf = vec![0u8; 16 * 1024];
+/// connection, so long-lived but active sessions must not be cut. Both
+/// directions are pumped independently so a blocked write on one side cannot
+/// stall the other, and every read/write is bounded by `idle`. Byte counts are
+/// returned even when a side fails, so the access log stays accurate.
+async fn copy_idle(client: &mut TcpStream, upstream: &mut TcpStream, idle: Duration) -> (u64, u64) {
+    let (client_rx, client_tx) = tokio::io::split(client);
+    let (upstream_rx, upstream_tx) = tokio::io::split(upstream);
+    let (from_client, from_upstream) = tokio::join!(
+        pump(client_rx, upstream_tx, idle),
+        pump(upstream_rx, client_tx, idle)
+    );
+    (from_client, from_upstream)
+}
+
+/// Move bytes one way until EOF, error or `idle` without progress.
+async fn pump<R, W>(mut reader: R, mut writer: W, idle: Duration) -> u64
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut sent = 0u64;
+    let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let deadline = tokio::time::sleep(idle);
-        tokio::pin!(deadline);
-        tokio::select! {
-            r = client.read(&mut cbuf) => match r? {
-                0 => {
-                    let _ = upstream.shutdown().await;
-                    return Ok((from_client, from_upstream));
-                }
-                n => {
-                    upstream.write_all(&cbuf[..n]).await?;
-                    from_client += n as u64;
-                }
-            },
-            r = upstream.read(&mut ubuf) => match r? {
-                0 => {
-                    let _ = client.shutdown().await;
-                    return Ok((from_client, from_upstream));
-                }
-                n => {
-                    client.write_all(&ubuf[..n]).await?;
-                    from_upstream += n as u64;
-                }
-            },
-            _ = &mut deadline => return Ok((from_client, from_upstream)),
+        let n = match tokio::time::timeout(idle, reader.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+        };
+        match tokio::time::timeout(idle, writer.write_all(&buf[..n])).await {
+            Ok(Ok(())) => sent += n as u64,
+            Ok(Err(_)) | Err(_) => break,
         }
     }
+    let _ = writer.shutdown().await;
+    sent
 }
 
 struct StreamLog {

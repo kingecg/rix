@@ -581,3 +581,33 @@ http {{
     );
     assert_eq!(fields[4], "12", "body_bytes_sent: {line}");
 }
+
+#[test]
+fn location_body_limit_can_relax_http_limit() {
+    let b = backend("relax");
+    let port = free_port();
+    // http-level cap is 8 bytes, the location explicitly disables the limit:
+    // the location setting must win instead of the two being ANDed together.
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log warn;
+events {{ worker_connections 64; }}
+
+http {{
+    client_max_body_size 8;
+    server {{
+        listen 127.0.0.1:{port};
+        location / {{
+            client_max_body_size 0;
+            proxy_pass http://127.0.0.1:{backend};
+        }}
+    }}
+}}
+"#,
+        backend = b.port
+    );
+    let _srv = Server::start(&[], &conf, port);
+    let r = request(port, "POST", "/", &[], &[b'x'; 32]);
+    assert_eq!(r.status, 200, "location limit 0 must mean unlimited");
+}

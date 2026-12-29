@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use http::header::LOCATION;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri, Version};
+use http_body_util::BodyExt;
 use hyper::upgrade::OnUpgrade;
 
 use rix_core::config::{IfAction, IfCond, IfOp, ReturnConf, RewriteConf, RewriteFlag, ScopeConf};
@@ -67,14 +68,31 @@ pub async fn handle(
     );
 
     apply_maps(&rt, &mut req);
+    let mut leftover = Some(body);
+    let mut applied_limit: Option<u64> = None;
     let (mut resp, logger) = if let Some(short) = rt.plugins.on_request(&mut req) {
         (
             super::body::text_response(short.status, short.body, &short.content_type),
             req.server.access_log.clone(),
         )
     } else {
-        serve(&rt, &mut req, body, on_upgrade).await
+        serve(&rt, &mut req, &mut leftover, &mut applied_limit, on_upgrade).await
     };
+
+    // Handlers that do not read the request body (static files, `return`, ...)
+    // still have to reject oversized streaming bodies with 413, so drain what is
+    // left: the limiter wrapper stops reading at `limit + 1` bytes.
+    if applied_limit.is_some() {
+        if let Some(b) = leftover.take() {
+            if let Ok(Err(e)) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), b.collect()).await
+            {
+                if crate::http::body::is_body_too_large(&*e) {
+                    resp = error_page_body(413);
+                }
+            }
+        }
+    }
 
     rt.plugins.on_response(&mut req, &mut resp);
     req.status = resp.status().as_u16();
@@ -115,10 +133,10 @@ enum RwOutcome {
 async fn serve(
     rt: &Arc<HttpRuntime>,
     req: &mut ReqState,
-    body: RixBody,
+    body: &mut Option<RixBody>,
+    applied_limit: &mut Option<u64>,
     on_upgrade: Option<OnUpgrade>,
 ) -> (Response<RixBody>, Arc<rix_log::AccessLogger>) {
-    let mut body = Some(body);
     let mut on_upgrade = on_upgrade;
     let mut uri = req.uri.clone();
     let mut internal = false;
@@ -128,7 +146,6 @@ async fn serve(
     let mut logger = req.server.access_log.clone();
     let mut guards: Vec<security::ConnGuard> = Vec::new();
     let mut server_rewritten = false;
-    let mut body_limited = false;
 
     loop {
         hops += 1;
@@ -149,24 +166,28 @@ async fn serve(
         req.if_proxy_pass = None;
 
         // Request body size is rejected before any rewrite/handler phase runs,
-        // mirroring nginx's request-header processing. A body without
-        // `Content-Length` (chunked / HTTP2) gets a limiting wrapper so the
-        // limit also applies while streaming to the upstream or the file sink.
-        if let Some(limit) = scope.client_max_body_size {
-            if limit > 0 {
-                if let Some(cl) = req
-                    .header_str("content-length")
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    if cl > limit {
-                        return (error_page_body(413), logger);
-                    }
+        // mirroring nginx's request-header processing. The effective limit is
+        // the scope's own setting (locations inherit server and http values at
+        // config time) with the http-level default as fallback; a body without
+        // `Content-Length` (chunked / HTTP2) is wrapped so the limit also
+        // applies while streaming. An internal redirect to a stricter location
+        // wraps again with the tighter limit.
+        let limit = effective_body_limit(rt, scope);
+        if limit > 0 {
+            if let Some(cl) = req
+                .header_str("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                if cl > limit {
+                    return (error_page_body(413), logger);
                 }
-                if !body_limited {
-                    body_limited = true;
-                    if let Some(b) = body.take() {
-                        body = Some(super::body::limit_body(b, limit));
-                    }
+            }
+            // `Option::is_none_or` would need Rust 1.82; MSRV is 1.80.
+            #[allow(clippy::unnecessary_map_or)]
+            if applied_limit.map_or(true, |applied| limit < applied) {
+                *applied_limit = Some(limit);
+                if let Some(b) = body.take() {
+                    *body = Some(super::body::limit_body(b, limit));
                 }
             }
         }
@@ -479,6 +500,15 @@ fn apply_rewrites(req: &mut ReqState, scope: &ScopeConf, uri: &mut Uri) -> RwOut
         }
     }
     RwOutcome::Done
+}
+
+/// `client_max_body_size` in effect for this scope. Location/server values win
+/// (they already carry inherited settings); otherwise nginx's 1 MiB default.
+fn effective_body_limit(rt: &HttpRuntime, scope: &rix_core::config::ScopeConf) -> u64 {
+    scope
+        .client_max_body_size
+        .or(rt.http.scope.client_max_body_size)
+        .unwrap_or(1 << 20)
 }
 
 fn build_return(r: &ReturnConf, req: &ReqState) -> Response<RixBody> {
