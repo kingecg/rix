@@ -39,6 +39,19 @@ const SENDFILE_CHUNK: u64 = 1 << 20;
 /// a single syscall; above it, the head write is followed by `sendfile`.
 const SMALL_BODY: u64 = 64 * 1024;
 
+/// The fast path can be forced off with `RIX_FASTPATH=off`, which the e2e suite
+/// uses to compare both code paths request by request.
+pub fn enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("RIX_FASTPATH").as_deref(),
+            Ok("off") | Ok("0") | Ok("no")
+        )
+    })
+}
+
 /// Connection IO that buffers request bytes so the fast path can be abandoned
 /// without losing data.
 pub struct ConnIo {
@@ -178,10 +191,7 @@ impl ConnIo {
                 continue;
             }
             if matches!(framing, Framing::Chunked) {
-                self.write_all(format!("{:x}\r\n", data.len()).as_bytes())
-                    .await?;
-                self.write_all(&data).await?;
-                self.write_all(b"\r\n").await?;
+                self.write_chunk(&data).await?;
             } else {
                 self.write_all(&data).await?;
             }
@@ -198,6 +208,14 @@ impl ConnIo {
             _ => {}
         }
         Ok(sent)
+    }
+
+    async fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut framed = Vec::with_capacity(data.len() + 8);
+        framed.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+        framed.extend_from_slice(data);
+        framed.extend_from_slice(b"\r\n");
+        self.write_all(&framed).await
     }
 }
 

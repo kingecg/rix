@@ -75,12 +75,16 @@ pub async fn serve(
             // itself and hands static file ranges to sendfile(2).
             #[cfg(target_os = "linux")]
             {
-                let io = fastpath::ConnIo::new(stream);
-                let io = match fastpath::try_serve(io, Arc::clone(&state), &init).await {
-                    Ok(()) => return,
-                    Err(io) => io,
-                };
-                serve_h1(io, state, init).await;
+                if fastpath::enabled() {
+                    let io = fastpath::ConnIo::new(stream);
+                    let io = match fastpath::try_serve(io, Arc::clone(&state), &init).await {
+                        Ok(()) => return,
+                        Err(io) => io,
+                    };
+                    serve_h1(io, state, init).await;
+                } else {
+                    serve_h1(TokioIo::new(stream), state, init).await;
+                }
             }
             #[cfg(not(target_os = "linux"))]
             serve_h1(TokioIo::new(stream), state, init).await;

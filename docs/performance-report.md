@@ -242,3 +242,24 @@ http {
 - gzip 响应体不是文件，走普通流式写出，因此该场景仍落后 nginx（30.4k vs 48.4k），属于压缩实现而非编码器问题。
 - 快路径不支持请求体、`Upgrade`、HTTP/1.0、超长请求头；这些请求会在消费任何字节前回退 hyper。
 - Pipelining 已支持（缓冲复用），但一条连接上出现不支持的方法时会永久回退到 hyper。
+
+## 附录 D：阶段 2——双模式回归与边界用例
+
+**开关**：`RIX_FASTPATH=off`（或 `0`/`no`）强制走 hyper 编码器，默认开启。e2e 用它把同一批请求同时打到两种实现上做逐项比对。
+
+**新增 [e2e_fastpath.rs](file:///workspace/crates/rix/tests/e2e_fastpath.rs)**（同配置起两个实例，快路径 on / off）：
+
+- 请求矩阵逐字段比对（状态码、`content-type`、`content-length`、`content-range`、`cache-control`、`expires`、`accept-ranges`、响应体）：`GET`/`HEAD` 文件、目录索引、404、`return` 响应、Range 206、`If-None-Match` 304、1 MiB 文件。
+- gzip：两种实现都校验 `content-encoding: gzip`、gzip 魔数与 chunked 解码，帧大小不作比较（各编码器可自由分块）。
+- 连接行为：同一连接 3 次 keep-alive 请求、一次写入两个请求（pipelining，响应按序）、`Connection: close` 后服务端确实关闭、空闲连接按 `client_header_timeout` 关闭。
+- 异常输入：畸形请求行（400）、70 KiB 请求头（快路径缓冲上限 32 KiB，回退 hyper 后两者结果一致）、`POST` 回退。
+- ETag/`last-modified` 不参与比对：两者都含 inode，两个实例使用各自的临时目录，天然不同；条件请求改为按各实例自己的 ETag 验证。
+
+**边界结论**
+
+- 两种实现的对外行为一致：`Date` 由快路径按秒缓存生成、`Connection` 由快路径统一写入、`304`/`204`/`HEAD` 不写实体、非文件响应按 `Content-Length` 或 chunked 输出。
+- 超过 32 KiB 的请求头走回退，语义与纯 hyper 完全一致（不再自行拼 431）。
+- 尝试把 chunked 帧合并成 16 KiB 批量写以改善 gzip：实测 27.2k（未合并 30.4k），多一次拷贝抵消收益，已回退。gzip 与 nginx 的差距来自压缩后端本身，不是编码器帧开销，需换更快实现（如 zlib-ng）才有明显改善。
+- TLS/HTTP/2/HTTP/3 依旧不适用：`sendfile` 无法穿透 TLS 加密，h2/h3 各自编码器也不暴露 socket fd；这些路径保持原实现。
+
+**回归**：`cargo test --workspace` 连跑两轮，18 个测试目标全部通过；`cargo clippy --all-targets -D warnings` 干净。一次全量并行运行中 `auth_basic_deny_and_rate_limit` 曾偶发失败一次（空响应，疑似端口/时序竞争），单测与全量重复 5 次均未复现。
