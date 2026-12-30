@@ -412,6 +412,15 @@ pub struct IfConf {
     pub actions: Vec<IfAction>,
 }
 
+/// `open_file_cache` settings; unset fields inherit from the enclosing scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenFileCacheConf {
+    /// `max=` entries, `Some(0)` means `off`.
+    pub max: Option<usize>,
+    pub inactive: Option<Duration>,
+    pub valid: Option<Duration>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScopeConf {
     pub root: Option<PathBuf>,
@@ -421,6 +430,7 @@ pub struct ScopeConf {
     pub access_log: Option<Vec<AccessLogConf>>,
     pub error_pages: Vec<ErrorPageConf>,
     pub client_max_body_size: Option<u64>,
+    pub open_file_cache: OpenFileCacheConf,
     pub gzip: GzipConf,
     pub add_headers: Vec<HeaderOp>,
     pub expires: Option<ExpiresConf>,
@@ -501,6 +511,15 @@ impl ScopeConf {
         }
         if !child.limit_conns.is_empty() {
             out.limit_conns = child.limit_conns.clone();
+        }
+        if child.open_file_cache.max.is_some() {
+            out.open_file_cache.max = child.open_file_cache.max;
+        }
+        if child.open_file_cache.inactive.is_some() {
+            out.open_file_cache.inactive = child.open_file_cache.inactive;
+        }
+        if child.open_file_cache.valid.is_some() {
+            out.open_file_cache.valid = child.open_file_cache.valid;
         }
         out.internal = parent.internal || child.internal;
         out.gzip = child.gzip.clone();

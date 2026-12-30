@@ -223,6 +223,8 @@ main
 | `expires off\|max\|epoch\|[+-]time` | http/server/location | 不支持 `@时间点` 形式 |
 | `add_header NAME VALUE [always]` | http/server/location | `always` 表示错误响应也添加；值支持变量 |
 | `client_max_body_size SIZE` | http/server/location | 超过返回 413 |
+| `open_file_cache off\|max=N [inactive=TIME]` | http/server/location | 缓存静态文件的句柄与元数据；`max` 为条目上限，超过后按最近最少使用淘汰。默认 `off` |
+| `open_file_cache_valid TIME` | http/server/location | 缓存条目的元数据重新校验间隔，默认 60s；文件变化后最多延迟该时间生效 |
 | `default_type TYPE` | http/server/location | 无扩展名/未知类型的响应类型 |
 | `server_tokens on\|off` | http/server/location | `off` 时 `Server: rix`，`on` 时 `rix/版本` |
 | `send_timeout TIME` | http/server/location | 解析保存（当前未用于超时控制） |
@@ -491,8 +493,8 @@ sendfile, tcp_nopush, tcp_nodelay, types_hash_max_size, types_hash_bucket_size,
 server_names_hash_bucket_size, server_names_hash_max_size, variables_hash_max_size,
 variables_hash_bucket_size, log_not_found, log_subrequest, recursive_error_pages,
 underscores_in_headers, ignore_invalid_headers, merge_slashes, charset, source_charset,
-msie_padding, msie_refresh, open_file_cache, open_file_cache_valid,
-open_file_cache_min_uses, open_file_cache_errors, client_body_timeout,
+msie_padding, msie_refresh, open_file_cache_min_uses, open_file_cache_errors,
+client_body_timeout,
 client_body_buffer_size, client_header_buffer_size, large_client_header_buffers,
 reset_timedout_connection, lingering_close, lingering_time, lingering_timeout,
 proxy_buffers, proxy_buffer_size, proxy_busy_buffers_size, proxy_temp_path,

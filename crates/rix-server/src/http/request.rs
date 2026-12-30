@@ -343,6 +343,7 @@ mod tests {
             conf: Arc::new(conf),
             access_log: Arc::new(rix_log::AccessLogger::default()),
             locations: vec![],
+            file_cache: None,
             acme: None,
         });
         ReqState::new(

@@ -6,20 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
 use http::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, LOCATION,
 };
 use http::{HeaderValue, Response, StatusCode};
-use http_body_util::StreamBody;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
 
 use rix_core::config::{LocationMatcher, ScopeConf};
 use rix_core::http_util::{self, RangeSpec};
 use rix_core::path::{decode_and_normalize, is_hidden, map_alias, map_root, strip_prefix};
 
 use super::body::{error_page_body, full, status_response, RixBody};
+use super::file_cache::{self, Lookup, OpenFile, Probe};
 use super::request::ReqState;
 
 pub async fn serve(
@@ -29,6 +26,7 @@ pub async fn serve(
     default_type: &str,
     prefix: &str,
     matcher: &LocationMatcher,
+    cache: Option<&file_cache::FileCache>,
 ) -> Response<RixBody> {
     let raw_path = req.uri.path().to_string();
     let Some(norm) = decode_and_normalize(&raw_path) else {
@@ -50,14 +48,11 @@ pub async fn serve(
         return error_page_body(404);
     };
 
-    let meta = match tokio::fs::metadata(&path).await {
-        Ok(m) => m,
-        Err(_) => return error_page_body(404),
-    };
-    if meta.is_dir() {
-        return serve_dir(req, &raw_path, &path, scope, types, default_type).await;
+    match file_cache::lookup(cache, &path).await {
+        Lookup::File(file) => serve_open_file(req, &path, &file, types, default_type),
+        Lookup::Dir => serve_dir(req, &raw_path, &path, scope, types, default_type, cache).await,
+        Lookup::Missing => error_page_body(404),
     }
-    serve_file(req, &path, &meta, types, default_type).await
 }
 
 /// Serve a directory: redirect to a trailing-slash URI, then index or autoindex.
@@ -68,6 +63,7 @@ pub async fn serve_dir(
     scope: &ScopeConf,
     types: &HashMap<String, String>,
     default_type: &str,
+    cache: Option<&file_cache::FileCache>,
 ) -> Response<RixBody> {
     if !raw_path.ends_with('/') {
         let mut target = format!("{raw_path}/");
@@ -87,10 +83,8 @@ pub async fn serve_dir(
         .unwrap_or_else(|| vec!["index.html".to_string()]);
     for name in index {
         let candidate = path.join(&name);
-        if let Ok(m) = tokio::fs::metadata(&candidate).await {
-            if m.is_file() {
-                return serve_file(req, &candidate, &m, types, default_type).await;
-            }
+        if let Lookup::File(file) = file_cache::lookup(cache, &candidate).await {
+            return serve_open_file(req, &candidate, &file, types, default_type);
         }
     }
     if scope.autoindex == Some(true) {
@@ -99,26 +93,40 @@ pub async fn serve_dir(
     error_page_body(403)
 }
 
+/// Resolve `path` (through the cache when enabled) and serve it.
 pub async fn serve_file(
-    req: &ReqState,
+    req: &mut ReqState,
     path: &Path,
-    meta: &std::fs::Metadata,
+    cache: Option<&file_cache::FileCache>,
     types: &HashMap<String, String>,
     default_type: &str,
 ) -> Response<RixBody> {
-    let len = meta.len();
-    let modified = meta.modified().ok();
-    let etag = http_util::etag_for(meta);
+    match file_cache::lookup(cache, path).await {
+        Lookup::File(file) => serve_open_file(req, path, &file, types, default_type),
+        _ => error_page_body(404),
+    }
+}
+
+fn serve_open_file(
+    req: &ReqState,
+    path: &Path,
+    file: &OpenFile,
+    types: &HashMap<String, String>,
+    default_type: &str,
+) -> Response<RixBody> {
+    let len = file.len;
+    let modified = file.modified;
+    let etag = &file.etag;
 
     // Conditional requests
     if let Some(inm) = req.header_str("if-none-match") {
-        if etag_matches(inm, &etag) {
-            return not_modified(&etag, modified);
+        if etag_matches(inm, etag) {
+            return not_modified(etag, modified);
         }
     } else if let (Some(ims), Some(m)) = (req.header_str("if-modified-since"), modified) {
         if let Some(t) = http_util::parse_http_date(ims) {
             if m <= t + std::time::Duration::from_secs(1) {
-                return not_modified(&etag, modified);
+                return not_modified(etag, modified);
             }
         }
     }
@@ -139,22 +147,10 @@ pub async fn serve_file(
     };
     let body_len = if len == 0 { 0 } else { end - start + 1 };
 
-    let file = match tokio::fs::File::open(path).await {
-        Ok(f) => f,
-        Err(_) => return error_page_body(404),
-    };
-    let mut file = file;
-    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-        return error_page_body(500);
-    }
-    let reader = file.take(body_len);
     let body: RixBody = if req.method == http::Method::HEAD {
         full(Bytes::new())
     } else {
-        http_body_util::BodyExt::boxed(http_body_util::BodyExt::map_err(
-            StreamBody::new(ReaderStream::new(reader).map_ok(http_body::Frame::data)),
-            |e| Box::new(e) as super::body::BoxError,
-        ))
+        file.body(start, body_len)
     };
 
     let mut resp = Response::new(body);
@@ -162,7 +158,7 @@ pub async fn serve_file(
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_str(&ctype).unwrap());
     h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    h.insert(ETAG, HeaderValue::from_str(&etag).unwrap());
+    h.insert(ETAG, HeaderValue::from_str(etag).unwrap());
     if let Some(m) = modified {
         if let Ok(v) = HeaderValue::from_str(&http_util::http_date(m)) {
             h.insert(LAST_MODIFIED, v);
@@ -271,6 +267,7 @@ pub async fn try_files(
     scope: &ScopeConf,
     prefix: &str,
     items: &[String],
+    cache: Option<&file_cache::FileCache>,
 ) -> TryFilesResult {
     use rix_core::vars::{expand, VarSource};
     if decode_and_normalize(req.uri.path()).is_none() {
@@ -309,28 +306,16 @@ pub async fn try_files(
                 .unwrap_or_else(|| vec!["index.html".to_string()]);
             for name in index {
                 let cand = fs_path.join(&name);
-                if tokio::fs::metadata(&cand)
-                    .await
-                    .map(|m| m.is_file())
-                    .unwrap_or(false)
-                {
+                if matches!(file_cache::probe(cache, &cand).await, Probe::File) {
                     return TryFilesResult::File(cand);
                 }
             }
             // A directory match without an index file: let the static module
             // issue the trailing-slash redirect or render autoindex.
-            if tokio::fs::metadata(&fs_path)
-                .await
-                .map(|m| m.is_dir())
-                .unwrap_or(false)
-            {
+            if matches!(file_cache::probe(cache, &fs_path).await, Probe::Dir) {
                 return TryFilesResult::Dir(fs_path);
             }
-        } else if tokio::fs::metadata(&fs_path)
-            .await
-            .map(|m| m.is_file())
-            .unwrap_or(false)
-        {
+        } else if matches!(file_cache::probe(cache, &fs_path).await, Probe::File) {
             return TryFilesResult::File(fs_path);
         }
     }

@@ -187,3 +187,28 @@ http {
 ```
 
 大文件对比另起一个 `server` 块：`listen 8082; root /tmp/bench-html;`，其余参数相同。
+
+## 附录 B：P0 优化落地记录（2026-12-30）
+
+已实现两项：
+
+1. **`open_file_cache`**：缓存打开的文件描述符与已校验元数据（size / mtime / ETag）。命中时不再执行 `stat` + `open`；`open_file_cache_valid` 到期后重新校验，文件变化自动重开，`max` 满时按最近最少使用淘汰。实现见 [file_cache.rs](file:///workspace/crates/rix-server/src/http/file_cache.rs)。
+2. **静态文件读取路径重写**：不再使用 `tokio::fs::File` + `ReaderStream`（每 8 KiB 一次阻塞池读）；≤64 KiB 的文件单次内联 `pread`，大文件按 256 KiB 分块读取。压测期间线程数从 107 降到 4。
+
+复测（同机 2 vCPU、`wrk -t2 -d10s`，RIX 使用与 nginx 对齐的静态配置）：
+
+| 场景 | 优化前 RIX | 优化后 RIX | nginx 基线 |
+| --- | --- | --- | --- |
+| `app.js` 755 B c32 | 31 866 | 76 342 | 80 973 |
+| `app.js` 755 B c64 | 30 223 | 72 117 | 77 447 |
+| `app.js` 755 B c128 | 28 829 | 70 458 | 75 390 |
+| `index.html` 309 B c64 | 26 835 | 78 220 | 77 610 |
+| `/health` c64 | 65 965 | 102 067 | 146 265 |
+| `app.js` gzip c64 | 16 429 | 29 788 | 48 900 |
+| `big.bin` 1 MiB c32 | 753（≈753 MiB/s） | 3 256（≈3.2 GiB/s） | 9 002（≈8.8 GiB/s） |
+
+- 仅关闭 `open_file_cache`（其余仍是新读取路径）时 c64 为 44 338 RPS，说明两项改动各贡献约 1.5× 与 1.6×。
+- 小文件静态吞吐从 nginx 的约 39% 提升到 93%–100%，gzip 场景提升到 61%。
+- 1 MiB 场景提升 4.3×，但与 nginx 仍有约 2.8× 差距，原因见下。
+
+**关于真正的 `sendfile` 零拷贝**：hyper 1.x 的响应体只能产出 `Bytes` 帧，连接写入由 hyper 的 HTTP/1 编码器持有，无法把 socket fd 交给 `sendfile(2)`（HTTP/2/3 同理受各自编码器约束）。要落地需要自行实现 HTTP/1 编码器或等待上游支持；当前大文件差距主要来自这一层用户态拷贝，属于该限制的直接结果。路线状态：P0 的文件缓存、去掉阻塞池读取已完成；`sendfile` 零拷贝待架构支持后评估。

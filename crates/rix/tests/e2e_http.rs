@@ -608,3 +608,49 @@ http {{
         "response must not wait for the stalled body, took {elapsed:?}"
     );
 }
+
+#[test]
+fn open_file_cache_validates_and_serves_changes() {
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 128; }}
+
+http {{
+    default_type text/plain;
+    open_file_cache max=16 inactive=60s;
+    open_file_cache_valid 100ms;
+
+    server {{
+        listen 127.0.0.1:{port};
+        root html;
+        location / {{
+            try_files $uri =404;
+        }}
+    }}
+}}
+"#
+    );
+    let files = [("html/a.txt", "one")];
+    let srv = Server::start(&files, &conf, port);
+
+    let r = get(port, "/a.txt");
+    assert_eq!((r.status, r.text().as_str()), (200, "one"));
+    let etag = r.header("etag").expect("etag").to_string();
+
+    // Conditional and range requests still work through the cached descriptor.
+    assert_eq!(
+        get_with(port, "/a.txt", &[("if-none-match", &etag)]).status,
+        304
+    );
+    let r = get_with(port, "/a.txt", &[("range", "bytes=1-2")]);
+    assert_eq!((r.status, r.text().as_str()), (206, "ne"));
+
+    std::fs::write(srv.dir.join("html/a.txt"), "three").unwrap();
+    wait_until(
+        || get(port, "/a.txt").text() == "three",
+        "cached file refreshed after open_file_cache_valid",
+    );
+}

@@ -24,6 +24,8 @@ const IGNORED: &[&str] = &[
     "sendfile",
     "tcp_nopush",
     "tcp_nodelay",
+    "open_file_cache_min_uses",
+    "open_file_cache_errors",
     "types_hash_max_size",
     "types_hash_bucket_size",
     "server_names_hash_bucket_size",
@@ -713,6 +715,35 @@ impl<'a> Builder<'a> {
             "client_max_body_size" => {
                 scope.client_max_body_size =
                     Some(parse_size(need(0, "a size")?).map_err(|e| d.err(e))?);
+            }
+            "open_file_cache" => {
+                if d.arg(0) == Some("off") {
+                    scope.open_file_cache.max = Some(0);
+                } else {
+                    if d.args.is_empty() {
+                        return Err(d.err("`open_file_cache` requires `max=` or `off`"));
+                    }
+                    for a in &d.args {
+                        if let Some(v) = a.strip_prefix("max=") {
+                            scope.open_file_cache.max =
+                                Some(parse_usize(v).map_err(|e| d.err(e))?);
+                        } else if let Some(v) = a.strip_prefix("inactive=") {
+                            scope.open_file_cache.inactive =
+                                Some(parse_duration(v).map_err(|e| d.err(e))?);
+                        } else {
+                            return Err(d.err(format!(
+                                "unknown `open_file_cache` parameter `{a}`"
+                            )));
+                        }
+                    }
+                    if scope.open_file_cache.max.is_none() {
+                        return Err(d.err("`open_file_cache` requires `max=`"));
+                    }
+                }
+            }
+            "open_file_cache_valid" => {
+                scope.open_file_cache.valid =
+                    Some(parse_duration(need(0, "a duration")?).map_err(|e| d.err(e))?);
             }
             "gzip" => scope.gzip.on = Some(parse_bool(need(0, "on/off")?).map_err(|e| d.err(e))?),
             "gzip_types" => {

@@ -231,6 +231,10 @@ async fn serve(
             // An internal redirect re-matches the location, so a proxy target
             // chosen by a previous location's `if` must not leak into this one.
             req.if_proxy_pass = None;
+            let file_cache: Option<Arc<crate::http::file_cache::FileCache>> = m
+                .location
+                .and_then(|l| l.file_cache.clone())
+                .or_else(|| server.file_cache.clone());
 
             resp = 'handle: {
                 // Request body size is rejected before any rewrite/handler phase
@@ -388,21 +392,24 @@ async fn serve(
                     )
                     .await
                 } else if let Some(tf) = &scope.try_files {
-                    match static_file::try_files(req, scope, &m.prefix, &tf.items).await {
+                    match static_file::try_files(
+                        req,
+                        scope,
+                        &m.prefix,
+                        &tf.items,
+                        file_cache.as_deref(),
+                    )
+                    .await
+                    {
                         static_file::TryFilesResult::File(path) => {
-                            match tokio::fs::metadata(&path).await {
-                                Ok(meta) => {
-                                    static_file::serve_file(
-                                        req,
-                                        &path,
-                                        &meta,
-                                        &rt.types,
-                                        &rt.default_type,
-                                    )
-                                    .await
-                                }
-                                Err(_) => error_page_body(404),
-                            }
+                            static_file::serve_file(
+                                req,
+                                &path,
+                                file_cache.as_deref(),
+                                &rt.types,
+                                &rt.default_type,
+                            )
+                            .await
                         }
                         static_file::TryFilesResult::Dir(path) => {
                             static_file::serve_dir(
@@ -412,6 +419,7 @@ async fn serve(
                                 scope,
                                 &rt.types,
                                 &rt.default_type,
+                                file_cache.as_deref(),
                             )
                             .await
                         }
@@ -435,6 +443,7 @@ async fn serve(
                         &rt.default_type,
                         &m.prefix,
                         &m.matcher,
+                        file_cache.as_deref(),
                     )
                     .await
                 }
