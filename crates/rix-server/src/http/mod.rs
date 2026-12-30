@@ -1,6 +1,8 @@
 pub mod body;
 pub mod conn;
 pub mod file_cache;
+#[cfg(target_os = "linux")]
+pub mod fastpath;
 pub mod filter;
 pub mod handler;
 pub mod proxy;

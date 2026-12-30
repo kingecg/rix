@@ -15,6 +15,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
 use crate::http::body::{BoxError, RixBody};
+#[cfg(target_os = "linux")]
+use crate::http::fastpath;
 use crate::http::handler::{self, ReqInput};
 use crate::runtime::HttpRuntime;
 
@@ -67,9 +69,21 @@ pub async fn serve(
             // over TLS, so h2c is opt-in via the preface sniff below).
             if init.http2 && is_h2c_preface(&stream, init.config.header_timeout).await {
                 serve_h2(TokioIo::new(stream), state, init).await;
-            } else {
-                serve_h1(TokioIo::new(stream), state, init).await;
+                return;
             }
+            // Plain HTTP/1.1 can bypass hyper: the fast path parses GET/HEAD
+            // itself and hands static file ranges to sendfile(2).
+            #[cfg(target_os = "linux")]
+            {
+                let io = fastpath::ConnIo::new(stream);
+                let io = match fastpath::try_serve(io, Arc::clone(&state), &init).await {
+                    Ok(()) => return,
+                    Err(io) => io,
+                };
+                serve_h1(io, state, init).await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            serve_h1(TokioIo::new(stream), state, init).await;
         }
     }
 }

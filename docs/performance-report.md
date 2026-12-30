@@ -211,4 +211,34 @@ http {
 - 小文件静态吞吐从 nginx 的约 39% 提升到 93%–100%，gzip 场景提升到 61%。
 - 1 MiB 场景提升 4.3×，但与 nginx 仍有约 2.8× 差距，原因见下。
 
-**关于真正的 `sendfile` 零拷贝**：hyper 1.x 的响应体只能产出 `Bytes` 帧，连接写入由 hyper 的 HTTP/1 编码器持有，无法把 socket fd 交给 `sendfile(2)`（HTTP/2/3 同理受各自编码器约束）。要落地需要自行实现 HTTP/1 编码器或等待上游支持；当前大文件差距主要来自这一层用户态拷贝，属于该限制的直接结果。路线状态：P0 的文件缓存、去掉阻塞池读取已完成；`sendfile` 零拷贝待架构支持后评估。
+**关于真正的 `sendfile` 零拷贝**：hyper 1.x 的响应体只能产出 `Bytes` 帧，连接写入由 hyper 的 HTTP/1 编码器持有，无法把 socket fd 交给 `sendfile(2)`。阶段 1 通过自研的明文 HTTP/1.1 快路径绕开了这一限制，结果见附录 C。
+
+## 附录 C：阶段 1 落地——明文 HTTP/1.1 快路径（2026-12-30）
+
+**实现**
+
+- 新增 [fastpath.rs](file:///workspace/crates/rix-server/src/http/fastpath.rs)：仅接管明文 HTTP/1.1 的 `GET`/`HEAD`。用 `httparse` 解析请求头，通过 `ConnIo`（实现 `hyper::rt::Read/Write`）在未提交前可随时把缓冲字节原样交回 hyper。
+- 流水线只执行一次：handler 新增 `handle_finished`，把访问日志推迟到响应真正写出之后（`PendingLog`），避免“先跑一遍再回退”造成限流计数或日志重复。
+- 响应写出：静态文件范围在 Linux 上用 `sendfile(2)`（每次最多 1 MiB，处理 `EAGAIN`/`EINTR`）；≤64 KiB 的响应（文件或内存体）合并进头部缓冲一次写出；`TCP_CORK` 包裹整个响应减少报文段；`Date` 按秒缓存。
+- 其它情况全部回退 hyper：非 GET/HEAD、带请求体、`Upgrade`、`Expect`、h2c、TLS、HTTP/1.0；`304`/`204`/`HEAD` 不写实体；非文件响应按 `Content-Length` 或 chunked 流式写出。
+
+**复测**（同机 2 vCPU、`wrk -t2 -d10s`，`open_file_cache` 开启）
+
+| 场景 | 快路径前 | 快路径后 | nginx 基线 |
+| --- | --- | --- | --- |
+| `app.js` 755 B c64 | 72 117 | 81 735 | 80 072 |
+| `index.html` 309 B c64 | 78 220 | 90 102 | 76 658 |
+| `/health` c64 | 102 067 | 103 246 | 161 359 |
+| `app.js` gzip c64 | 29 788 | 30 368 | 48 399 |
+| `big.bin` 1 MiB c32 | 3 256（3.2 GiB/s） | 8 703（≈8.5 GiB/s） | 9 055（≈8.8 GiB/s） |
+
+- 1 MiB 场景提升 2.7×，达到 nginx 的 96%，`sendfile` 已生效（响应体不再经过用户态拷贝）。
+- 小文件吞吐与 nginx 持平或略高；`/health` 与快路径前持平，说明合并写入抵消了自研写出的固定开销。
+- 机器噪声较大：同一配置多次测量，`app.js` c64 在 69k–82k 之间波动，nginx 在 77k–80k 之间。
+
+**限制**
+
+- 仅明文 HTTP/1.1 受益；TLS（`sendfile` 无法穿透加密）、HTTP/2、HTTP/3 仍走 hyper/各自编码器。
+- gzip 响应体不是文件，走普通流式写出，因此该场景仍落后 nginx（30.4k vs 48.4k），属于压缩实现而非编码器问题。
+- 快路径不支持请求体、`Upgrade`、HTTP/1.0、超长请求头；这些请求会在消费任何字节前回退 hyper。
+- Pipelining 已支持（缓冲复用），但一条连接上出现不支持的方法时会永久回退到 hyper。
