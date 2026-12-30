@@ -448,7 +448,19 @@ fn raw_chunked_status(port: u16, payload: &[u8]) -> String {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    // 服务器刚起来时端口可能尚未稳定接受连接（master 先 bind、worker 随后就绪），
+    // 直接 connect 会在 CI 上偶发 ConnectionRefused。这里做有限重试消除竞态。
+    let mut sock = None;
+    for _ in 0..50 {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(40)),
+        }
+    }
+    let mut sock = sock.expect("connect");
     sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .expect("timeout");
     let _ =
