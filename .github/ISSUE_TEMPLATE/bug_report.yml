@@ -1,0 +1,60 @@
+name: 配置兼容性问题
+description: 某个 nginx 配置在 RIX 上行为不对、报错，或者根本跑不起来
+title: "[config] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        配置兼容性是 RIX 目前最需要反馈的部分。信息给得越全，定位越快。
+
+        如果是"不确定算不算 bug"或者想问怎么配，请去 [Discussions](https://github.com/kingecg/rix/discussions) 而不是开 issue。
+
+  - type: textarea
+    id: conf
+    attributes:
+      label: 最小复现配置
+      description: 贴出能复现问题的最小 nginx 配置片段。敏感信息可以替换，但请保留指令结构。
+      render: nginx
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: nginx 上的行为
+      description: 同一份配置在 nginx 上是什么表现（状态码、响应头、日志等）
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: RIX 上的行为
+      description: 实际表现，请贴完整报错信息，不要只说"不工作"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: RIX 版本
+      description: 运行 `rix --version` 的输出
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: nginx_version
+    attributes:
+      label: 对照的 nginx 版本
+      placeholder: "1.24.0"
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: |
+        - `rix -c xxx.conf -t` 的完整输出
+        - 相关 error_log
+        - 操作系统与架构
+      render: shell
