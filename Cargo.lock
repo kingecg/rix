@@ -1408,14 +1408,14 @@ dependencies = [
 
 [[package]]
 name = "rix-mod-autossl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rix-plugin-api",
 ]
 
 [[package]]
 name = "rix-mod-hello"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rix-plugin-api",
 ]
