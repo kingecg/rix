@@ -1,0 +1,94 @@
+name: Publish
+
+# 发布到 crates.io。包名是 `xrix`（`rix` 已被 2018 年的一个 Matrix 客户端占用），
+# 但仓库、品牌、插件模块名（rix_mod_*）仍沿用 RIX。
+#
+# 发布是不可逆的：同一个版本号只能发一次，发错了只能发下一个版本。
+# 所以默认 dry_run=true，只做打包校验；确认无误后再手动改成 false 真发。
+#
+# 顺序由依赖关系决定：
+#   rix-core  ->  rix-plugin-api  ->  rix-log  ->  rix-server  ->  xrix
+# 每发一个都要等 crates.io 索引更新，否则下一个包的依赖解析会失败。
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只校验打包内容，不真正发布"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: publish to crates.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: publish
+
+      - name: 打包校验
+        shell: bash
+        run: |
+          set -eu
+          for c in rix-core rix-plugin-api rix-log rix-server xrix; do
+            echo "==> package $c"
+            cargo package --locked --no-verify -p "$c"
+          done
+          echo
+          echo "==> 生成的包与体积"
+          ls -lh target/package/*.crate
+          echo
+          echo "==> 最大的包是否超过 crates.io 的 10MB 上限"
+          find target/package -name '*.crate' -size +10M | while read -r f; do
+            echo "!! 超限: $f"
+            exit 1
+          done
+          echo "全部在 10MB 以内"
+
+      - name: 发布
+        if: ${{ inputs.dry_run == false }}
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          set -eu
+          for c in rix-core rix-plugin-api rix-log rix-server xrix; do
+            echo "==> publish $c"
+            ok=0
+            for attempt in 1 2 3; do
+              if cargo publish --locked -p "$c"; then ok=1; break; fi
+              echo "    第 $attempt 次失败，等索引更新后重试"
+              sleep 60
+            done
+            if [ "$ok" != 1 ]; then
+              echo "!! $c 发布失败，中止后续步骤"
+              exit 1
+            fi
+            echo "    已发布，等待 crates.io 索引更新"
+            sleep 90
+          done
+
+      - name: 结果
+        if: ${{ inputs.dry_run == false }}
+        shell: bash
+        run: |
+          set -eu
+          for c in rix-core rix-plugin-api rix-log rix-server xrix; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "rix-ci/1.0" "https://crates.io/api/v1/crates/$c")
+            echo "$c -> HTTP $code"
+          done
+          echo
+          echo "https://crates.io/crates/xrix"
