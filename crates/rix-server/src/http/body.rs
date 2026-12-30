@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use http::{header, HeaderValue, Response, StatusCode};
+use http_body::Frame;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use std::convert::Infallible;
@@ -10,19 +11,84 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use super::file_cache::FileBody;
+
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub type RixBody = BoxBody<Bytes, BoxError>;
+/// Type-erased body used for every response that is not a static file.
+pub type ErasedBody = BoxBody<Bytes, BoxError>;
+
+/// Response body.
+///
+/// Almost everything is type-erased, but static file responses keep their
+/// descriptor and range so a connection driver can hand the fd to
+/// `sendfile(2)` instead of copying the file through userspace.
+pub enum RixBody {
+    Erased(ErasedBody),
+    File(FileBody),
+}
+
+impl RixBody {
+    /// Erase any body into [`RixBody::Erased`].
+    pub fn erased<B>(body: B) -> Self
+    where
+        B: http_body::Body<Data = Bytes> + Send + Sync + 'static,
+        B::Error: Into<BoxError>,
+    {
+        RixBody::Erased(BoxBody::new(body.map_err(|e| e.into())))
+    }
+
+    pub fn from_file(body: FileBody) -> Self {
+        RixBody::File(body)
+    }
+
+    /// The file range behind this body, if it is a static file response.
+    pub fn file(&self) -> Option<&FileBody> {
+        match self {
+            RixBody::File(f) => Some(f),
+            RixBody::Erased(_) => None,
+        }
+    }
+}
+
+impl http_body::Body for RixBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        match self.get_mut() {
+            RixBody::Erased(body) => Pin::new(body).poll_frame(cx),
+            RixBody::File(body) => Pin::new(body).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            RixBody::Erased(body) => body.is_end_stream(),
+            RixBody::File(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self {
+            RixBody::Erased(body) => body.size_hint(),
+            RixBody::File(body) => body.size_hint(),
+        }
+    }
+}
+
+fn never(e: Infallible) -> BoxError {
+    match e {}
+}
 
 pub fn empty() -> RixBody {
-    Full::new(Bytes::new())
-        .map_err(|e: Infallible| match e {})
-        .boxed()
+    RixBody::erased(Full::new(Bytes::new()).map_err(never))
 }
 
 pub fn full(data: impl Into<Bytes>) -> RixBody {
-    Full::new(data.into())
-        .map_err(|e: Infallible| match e {})
-        .boxed()
+    RixBody::erased(Full::new(data.into()).map_err(never))
 }
 
 pub fn text_response(status: u16, body: impl Into<Bytes>, content_type: &str) -> Response<RixBody> {
@@ -134,7 +200,7 @@ pub fn limit_body(body: RixBody, limit: u64) -> RixBody {
     if limit == 0 {
         return body;
     }
-    BoxBody::new(LimitedBody {
+    RixBody::erased(LimitedBody {
         inner: body,
         remaining: limit,
     })
@@ -205,7 +271,7 @@ impl http_body::Body for SharedLimitedBody {
 pub fn limit_body_shared(body: RixBody, limit: u64) -> (RixBody, LimitHandle) {
     let shared = Arc::new(AtomicU64::new(limit));
     (
-        BoxBody::new(SharedLimitedBody {
+        RixBody::erased(SharedLimitedBody {
             inner: body,
             limit: Arc::clone(&shared),
             seen: 0,
@@ -271,7 +337,7 @@ impl http_body::Body for TailBody {
 
 /// Wrap a body so `on_end` receives the number of data bytes actually sent.
 pub fn with_on_end(body: RixBody, on_end: impl FnOnce(u64) + Send + Sync + 'static) -> RixBody {
-    BoxBody::new(TailBody {
+    RixBody::erased(TailBody {
         inner: body,
         bytes: 0,
         on_end: Some(Box::new(on_end)),
@@ -306,7 +372,7 @@ impl<G: Unpin> http_body::Body for GuardedBody<G> {
 
 /// Keep `guard` alive for as long as the body is being sent.
 pub fn with_guard<G: Send + Sync + Unpin + 'static>(body: RixBody, guard: G) -> RixBody {
-    BoxBody::new(GuardedBody {
+    RixBody::erased(GuardedBody {
         inner: body,
         _guard: guard,
     })
@@ -343,5 +409,22 @@ mod tests {
         let got = body.collect().await.unwrap().to_bytes();
         assert_eq!(got, Bytes::from_static(b"hello"));
         assert_eq!(seen.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn file_bodies_stay_identifiable() {
+        let dir = std::env::temp_dir().join(format!("rix-body-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        std::fs::write(&path, b"abc").unwrap();
+        let body = RixBody::from_file(crate::http::file_cache::FileBody::new(
+            Arc::new(std::fs::File::open(&path).unwrap()),
+            1,
+            2,
+        ));
+        let file = body.file().expect("file body");
+        assert_eq!(file.range(), (1, 2));
+        assert!(full("x").file().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

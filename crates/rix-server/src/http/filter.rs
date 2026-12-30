@@ -226,7 +226,7 @@ fn maybe_gzip(
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = StreamReader::new(stream);
     let encoder = GzipEncoder::with_quality(reader, Level::Precise(g.comp_level as i32));
-    let body: RixBody = http_body_util::BodyExt::boxed(http_body_util::BodyExt::map_err(
+    let body: RixBody = RixBody::erased(http_body_util::BodyExt::map_err(
         StreamBody::new(ReaderStream::new(encoder).map_ok(http_body::Frame::data)),
         |e| Box::new(e) as super::body::BoxError,
     ));

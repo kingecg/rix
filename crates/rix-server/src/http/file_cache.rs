@@ -19,7 +19,6 @@ use std::time::{Duration, Instant, SystemTime};
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use http_body::Frame;
-use http_body_util::combinators::BoxBody;
 
 use rix_core::config::OpenFileCacheConf;
 use rix_core::http_util;
@@ -115,7 +114,7 @@ pub struct OpenFile {
 impl OpenFile {
     /// Body streaming `len` bytes starting at `start`.
     pub fn body(&self, start: u64, len: u64) -> RixBody {
-        BoxBody::new(FileBody::new(Arc::clone(&self.file), start, len))
+        RixBody::from_file(FileBody::new(Arc::clone(&self.file), start, len))
     }
 }
 
@@ -340,6 +339,16 @@ impl FileBody {
             remaining: len,
             pending: None,
         }
+    }
+
+    /// Descriptor backing this body.
+    pub fn file(&self) -> &Arc<File> {
+        &self.file
+    }
+
+    /// `(offset, remaining)`: the range that has not been sent yet.
+    pub fn range(&self) -> (u64, u64) {
+        (self.pos, self.remaining)
     }
 }
 

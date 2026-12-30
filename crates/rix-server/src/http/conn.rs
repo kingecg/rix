@@ -172,7 +172,7 @@ async fn dispatch(
     let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
     let (parts, body) = req.into_parts();
     let version = parts.version;
-    let body: RixBody = body.map_err(|e| Box::new(e) as BoxError).boxed();
+    let body: RixBody = RixBody::erased(body.map_err(|e| Box::new(e) as BoxError));
     let rt = state.load_full();
     let input = ReqInput {
         method: parts.method,
