@@ -389,20 +389,16 @@ async fn serve(
                     .await
                 } else if let Some(tf) = &scope.try_files {
                     match static_file::try_files(req, scope, &m.prefix, &tf.items).await {
-                        static_file::TryFilesResult::File(path) => {
-                            match tokio::fs::metadata(&path).await {
-                                Ok(meta) => {
-                                    static_file::serve_file(
-                                        req,
-                                        &path,
-                                        &meta,
-                                        &rt.types,
-                                        &rt.default_type,
-                                    )
-                                    .await
-                                }
-                                Err(_) => error_page_body(404),
-                            }
+                        static_file::TryFilesResult::File(path, meta) => {
+                            static_file::serve_file(
+                                req,
+                                &path,
+                                &meta,
+                                &rt.types,
+                                &rt.default_type,
+                                scope,
+                            )
+                            .await
                         }
                         static_file::TryFilesResult::Dir(path) => {
                             static_file::serve_dir(
@@ -483,7 +479,7 @@ async fn serve(
             }
         }
 
-        filter::apply(rt, req, &mut resp, scope, override_status);
+        filter::apply(req, &mut resp, scope, override_status);
         drop(guards);
         return (resp, logger);
     }

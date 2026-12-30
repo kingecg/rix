@@ -197,15 +197,15 @@ main
 | 指令 | 说明 |
 | --- | --- |
 | `server { ... }` | 虚拟主机 |
-| `upstream NAME { ... }` | 上游组，见 4.8 |
+| `upstream NAME { ... }` | 上游组，见 4.9 |
 | `map $src $dst { ... }` | 变量映射：`default VALUE;` + 字面量键值对；**不支持正则键** |
-| `log_format NAME [escape=json] "fmt";` | 定义日志格式，见 4.10 |
+| `log_format NAME [escape=json] "fmt";` | 定义日志格式，见 4.11 |
 | `limit_req_zone $key zone=NAME:SIZE rate=Nr/s;` | 令牌桶限流 zone（`SIZE` 仅取名字，容量不生效） |
 | `limit_conn_zone $key zone=NAME:SIZE;` | 连接数限制 zone |
 | `types { type ext1 ext2; ... }` | MIME 映射，通常 `include mime.types;` |
 | `default_type TYPE` | 默认 `text/plain` |
 | `http2_max_concurrent_streams N` | HTTP/2 并发流上限，默认 128 |
-| `ssl_protocols ...` | http 级默认协议，见 4.9 |
+| `ssl_protocols ...` | http 级默认协议，见 4.10 |
 | `rix_module NAME args...` | 向插件传递模块参数（可多次） |
 | `index / autoindex / root / gzip* / add_header / ...` | 作为 server/location 的默认值继承，见后续小节 |
 
@@ -243,7 +243,32 @@ main
 仅在客户端发送 `Accept-Encoding: gzip` 时压缩；`gzip_buffers`、`gzip_disable`、
 `gzip_http_version`、`gzip_proxied`、`gzip_static` 接受但无动作。
 
-### 4.5 重写与条件
+### 4.5 open_file_cache
+
+| 指令 | 上下文 | 说明 |
+| --- | --- | --- |
+| `open_file_cache max=N [inactive=TIME]` | http/server/location | 开启静态文件缓存；默认关闭（与 nginx 一致） |
+| `open_file_cache_valid TIME` | http/server/location | 元数据有效期，默认 60s，仅在缓存开启时生效 |
+
+开启后 `root`/`alias` 下的静态文件会缓存：
+
+- 文件元数据（大小、mtime、ETag），在 `open_file_cache_valid` 内不再 `stat`；
+- **不超过 128 KB** 的文件内容，直接以内存 `Bytes` 响应（Range 请求从缓存切片）；
+- 静态文件的 gzip 结果（≤1 MB），压缩一次后按 `(路径, ETag, 级别)` 命中，首次未命中的
+  请求照常流式压缩，同时在后台预热缓存。
+
+`valid` 到期后下一次请求重新 `stat`；文件变化会生成新 ETag，因此不会命中旧的压缩结果。
+`inactive` 用于缓存满（`max`）时淘汰最近未使用的条目。内容缓存有 32 MB、压缩缓存有 16 MB
+的进程内上限，超出后只保留元数据。
+
+```nginx
+open_file_cache max=1024 inactive=60s;
+open_file_cache_valid 60s;
+```
+
+`open_file_cache_min_uses`、`open_file_cache_errors` 仍为兼容性忽略。
+
+### 4.6 重写与条件
 
 | 指令 | 上下文 | 说明 |
 | --- | --- | --- |
@@ -268,7 +293,7 @@ if ($var !~* regex) { ... }
 其中 `proxy_pass` 只允许出现在 `location` 内的 `if` 中，且**不能带 URI 部分**
 （不能写 `/v1/`），否则报错。
 
-### 4.6 访问控制与安全
+### 4.7 访问控制与安全
 
 | 指令 | 说明 |
 | --- | --- |
@@ -282,7 +307,7 @@ if ($var !~* regex) { ... }
 `limit_req_zone` / `limit_conn_zone` 在 http 层声明，`limit_req` / `limit_conn` 在
 server/location 引用；引用不存在的 zone 会告警。
 
-### 4.7 反向代理
+### 4.8 反向代理
 
 | 指令 | 说明 |
 | --- | --- |
@@ -318,7 +343,7 @@ location / { set $t http://127.0.0.1:9000; proxy_pass $t; }  # 变量目标，�
 - 直连目标（非 upstream 组）解析出多个地址时，按主机名交给连接器逐个尝试，
   因此带请求体的请求也能在首个地址不可达时回退到下一个地址。
 
-### 4.8 upstream
+### 4.9 upstream
 
 ```nginx
 upstream app {
@@ -350,7 +375,7 @@ upstream app {
 
 多个负载均衡指令同时出现时最后一个生效，并给出告警。
 
-### 4.9 监听与 TLS
+### 4.10 监听与 TLS
 
 `listen` 形式：
 
@@ -376,7 +401,7 @@ listen 53 udp;                # stream 中的 UDP
 
 `listen ... ssl` 必须有证书（或由插件提供，如 `autossl`），否则 `-t` 报错。
 
-### 4.10 日志
+### 4.11 日志
 
 ```nginx
 log_format main '$remote_addr - $remote_user [$time_local] "$request" '
@@ -396,7 +421,7 @@ access_log logs/access.log main buffer=32k flush=1s rotate=100m rotate_keep=7;
 `access_log`/`log_format` 在 http 层定义后可在 server/location 使用；`stream` 块也有
 自己的 `access_log`/`log_format`。
 
-### 4.11 stream（四层代理）
+### 4.12 stream（四层代理）
 
 ```nginx
 stream {
@@ -423,7 +448,7 @@ stream {
 | `proxy_connect_timeout TIME` | 连接上游超时，默认 60s |
 | `upstream` / `log_format` / `access_log` | 同 http，复用负载均衡与日志 |
 
-### 4.12 插件
+### 4.13 插件
 
 | 指令 | 说明 |
 | --- | --- |
@@ -491,7 +516,7 @@ sendfile, tcp_nopush, tcp_nodelay, types_hash_max_size, types_hash_bucket_size,
 server_names_hash_bucket_size, server_names_hash_max_size, variables_hash_max_size,
 variables_hash_bucket_size, log_not_found, log_subrequest, recursive_error_pages,
 underscores_in_headers, ignore_invalid_headers, merge_slashes, charset, source_charset,
-msie_padding, msie_refresh, open_file_cache, open_file_cache_valid,
+msie_padding, msie_refresh,
 open_file_cache_min_uses, open_file_cache_errors, client_body_timeout,
 client_body_buffer_size, client_header_buffer_size, large_client_header_buffers,
 reset_timedout_connection, lingering_close, lingering_time, lingering_timeout,

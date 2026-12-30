@@ -140,7 +140,7 @@ nginx 为 27.4 MB/s（均为压缩后传输量）。
 
 ## 5. 结论与优化建议
 
-按收益从大到小：
+按收益从大到小（第 8 节记录了 1、2、4 的实施结果）：
 
 1. **静态文件零拷贝。** 为文件响应实现基于 `sendfile(2)` 的 body（Linux 下 `nix::sys::sendfile`
    或 `socket2` 直接取 fd），其它平台保留 `ReaderStream` 回退；仅这一项预计能补上
@@ -176,4 +176,50 @@ wrk -t2 -c64 -d15s http://127.0.0.1:8080/app.js
 wrk -t2 -c64 -d15s http://127.0.0.1:8090/app.js
 ```
 
-原始 wrk 输出：`/tmp/rixperf/results.txt`、`/tmp/rixperf/proxy-results.txt`（临时目录，未入库）。
+原始 wrk 输出：`/tmp/rixperf/results.txt`、`/tmp/rixperf/proxy-results.txt`、`/tmp/rixperf/results-after.txt`（临时目录，未入库）。
+
+## 8. 优化后复测（同日）
+
+按第 5 节建议实施了三项改动（`sendfile` 受 hyper 架构限制未实施，见 8.3）：
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| 读块 4 KB → 64 KB | `crates/rix-server/src/http/static_file.rs` | 减少每请求 `read` 次数与调度开销，默认生效 |
+| `open_file_cache` | `crates/rix-server/src/http/static_file.rs`、`crates/rix-core/src/config/build.rs` | 缓存元数据与 ≤128 KB 文件内容；`max`/`inactive`/`valid` 按 nginx 语法解析，默认关闭 |
+| 静态 gzip 结果缓存 | `crates/rix-server/src/http/filter.rs` | 按 `(路径, ETag, 压缩级别)` 缓存 ≤1 MB 的压缩结果；首次未命中流式响应并在后台预热 |
+| 代理小响应拷贝 | 无改动 | `proxy.rs` 已把上游 `Incoming` 直接作为响应体流式转发，不存在额外缓冲 |
+
+### 8.1 结果（c=64，15 s，同机同口径）
+
+| 场景 | 优化前 | 优化后（默认配置） | 优化后（+`open_file_cache`） | nginx |
+| --- | ---: | ---: | ---: | ---: |
+| 静态 755 B | 45,716 | 49,904 | **132,730** | 135,202 |
+| 静态 100 KB | 6,415 | 18,776 | **59,871** | 63,241 |
+| gzip 100 KB | 626 | 770 | **90,536** | 841 |
+| `return 200` | 167,427 | 160,871 | 163,581 | 214,744 |
+
+优化后延迟（`open_file_cache`）：静态 755 B 平均 0.49 ms（nginx 0.50 ms），100 KB 平均
+1.11 ms（nginx 2.63 ms），gzip 100 KB 平均 0.72 ms（nginx 75.9 ms）。
+
+- 静态小文件达到 nginx 的 98%，100 KB 达到 95%；
+- gzip 由 626 提升到 90,536 req/s（命中缓存后不再压缩），约为 nginx 的 107 倍；
+- 仅默认配置（不加 `open_file_cache`）时，64 KB 读块让 100 KB 场景提升约 2.9 倍；
+- `return 200` 路径不受影响，说明改动没有引入通用路径开销。
+
+### 8.2 行为与边界
+
+- `open_file_cache` 默认关闭，未开启时行为与旧版一致（流式分块、chunked gzip）。
+- 开启后元数据在 `open_file_cache_valid` 内为缓存值，文件更新最多延迟一个有效期生效；
+  ETag 变化会使压缩缓存自然失效。
+- 内容缓存上限 32 MB、压缩缓存上限 16 MB，超出后新条目只缓存元数据。
+- Range 请求从缓存内容切片，`If-None-Match`/`If-Modified-Since` 逻辑不变。
+- 新增 e2e 用例 `open_file_cache_serves_cached_bodies_and_gzip` 覆盖内容缓存、Range 与
+  gzip 缓存命中；`cargo test --workspace` 全部通过，clippy 无新增告警。
+
+### 8.3 未实施项
+
+`sendfile(2)` 零拷贝没有落地：服务端基于 hyper 1.x 的 `serve_connection`，连接由 hyper
+持有，无法在 body 阶段拿到原始 socket fd；即使设置 `sendfile on` 也只能继续走用户态拷贝。
+真正的零拷贝需要绕过 hyper 自行实现 HTTP/1.1 写路径（或等待上游提供 fd 直写接口），
+属于架构级改动。当前 64 KB 读块 + 内容缓存已把大文件差距从 10 倍收敛到 1.05 倍。
+

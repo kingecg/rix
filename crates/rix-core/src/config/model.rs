@@ -145,6 +145,20 @@ impl GzipConf {
     }
 }
 
+/// `open_file_cache` settings. `None` on [`ScopeConf`] means the cache is off,
+/// matching nginx's default.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenFileCacheConf {
+    /// Upper bound on cached entries (`max=`).
+    pub max_entries: usize,
+    /// Entries unused for this long are dropped when the cache is full
+    /// (`inactive=`).
+    pub inactive: Duration,
+    /// Metadata older than this is refreshed on the next request
+    /// (`open_file_cache_valid`).
+    pub valid: Duration,
+}
+
 /// Resolved gzip settings used by the runtime.
 #[derive(Debug, Clone)]
 pub struct GzipConfig {
@@ -441,6 +455,21 @@ pub struct ScopeConf {
     pub keepalive_requests: Option<u64>,
     pub client_header_timeout: Option<Duration>,
     pub server_tokens: Option<bool>,
+    pub open_file_cache: Option<OpenFileCacheConf>,
+    pub open_file_cache_valid: Option<Duration>,
+}
+
+impl ScopeConf {
+    /// Effective file cache settings; `open_file_cache_valid` only matters when
+    /// `open_file_cache` is enabled, like nginx.
+    pub fn file_cache(&self) -> Option<OpenFileCacheConf> {
+        self.open_file_cache.map(|mut c| {
+            if let Some(valid) = self.open_file_cache_valid {
+                c.valid = valid;
+            }
+            c
+        })
+    }
 }
 
 impl ScopeConf {
@@ -464,7 +493,9 @@ impl ScopeConf {
             keepalive_timeout,
             keepalive_requests,
             client_header_timeout,
-            server_tokens
+            server_tokens,
+            open_file_cache,
+            open_file_cache_valid
         );
         if child.alias.is_some() {
             out.alias = child.alias.clone();

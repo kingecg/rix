@@ -3,9 +3,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Instant, SystemTime};
 
 use bytes::Bytes;
+use dashmap::DashMap;
 use futures_util::TryStreamExt;
 use http::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, LOCATION,
@@ -15,12 +18,189 @@ use http_body_util::StreamBody;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use rix_core::config::{LocationMatcher, ScopeConf};
+use rix_core::config::{LocationMatcher, OpenFileCacheConf, ScopeConf};
 use rix_core::http_util::{self, RangeSpec};
 use rix_core::path::{decode_and_normalize, is_hidden, map_alias, map_root, strip_prefix};
 
 use super::body::{error_page_body, full, status_response, RixBody};
 use super::request::ReqState;
+
+/// Read size for file bodies. Larger chunks cut syscalls and scheduler wakeups
+/// per response, which dominates static-file throughput on the userspace path.
+const STREAM_CHUNK: usize = 64 * 1024;
+
+/// Files up to this size are kept in memory by `open_file_cache`.
+const SMALL_FILE_LIMIT: u64 = 128 * 1024;
+
+/// Hard cap on the bytes held by the small-file body cache.
+const BODY_CACHE_BUDGET: usize = 32 * 1024 * 1024;
+
+/// File metadata resolved once per request (or cached).
+#[derive(Clone)]
+pub struct FileMeta {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub is_dir: bool,
+    pub etag: String,
+}
+
+impl FileMeta {
+    fn from_std(meta: &std::fs::Metadata) -> Self {
+        FileMeta {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            is_dir: meta.is_dir(),
+            etag: http_util::etag_for(meta),
+        }
+    }
+}
+
+/// Marker attached to static responses so the gzip filter can cache the
+/// compressed representation without buffering arbitrary proxy bodies.
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub struct StaticCacheKey {
+    pub path: PathBuf,
+    pub etag: String,
+}
+
+struct CachedFile {
+    meta: FileMeta,
+    body: Option<Arc<Bytes>>,
+    expires: Instant,
+    last_used: Instant,
+}
+
+fn file_cache() -> &'static DashMap<PathBuf, CachedFile> {
+    static CACHE: OnceLock<DashMap<PathBuf, CachedFile>> = OnceLock::new();
+    CACHE.get_or_init(DashMap::new)
+}
+
+static CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn release_body(entry: &CachedFile) {
+    if let Some(body) = &entry.body {
+        CACHED_BYTES.fetch_sub(body.len(), Ordering::Relaxed);
+    }
+}
+
+/// Resolve metadata, going through `open_file_cache` when it is enabled.
+pub async fn inspect(path: &Path, scope: &ScopeConf) -> Option<FileMeta> {
+    let Some(cfg) = scope.file_cache() else {
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        return Some(FileMeta::from_std(&meta));
+    };
+    let now = Instant::now();
+    if let Some(mut entry) = file_cache().get_mut(path) {
+        if entry.expires > now {
+            entry.last_used = now;
+            return Some(entry.meta.clone());
+        }
+    }
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    let meta = FileMeta::from_std(&meta);
+    store(path, &meta, None, cfg, now);
+    Some(meta)
+}
+
+/// Body bytes for small files, cached when `open_file_cache` is on.
+async fn load_body(path: &Path, meta: &FileMeta, scope: &ScopeConf) -> Option<Arc<Bytes>> {
+    let cfg = scope.file_cache()?;
+    if meta.is_dir || meta.len == 0 || meta.len > SMALL_FILE_LIMIT {
+        return None;
+    }
+    let now = Instant::now();
+    if let Some(entry) = file_cache().get(path) {
+        if entry.expires > now {
+            if let Some(body) = &entry.body {
+                return Some(Arc::clone(body));
+            }
+        }
+    }
+    let data = tokio::fs::read(path).await.ok()?;
+    if data.len() as u64 != meta.len {
+        return None;
+    }
+    let body = Arc::new(Bytes::from(data));
+    attach_body(path, meta, Arc::clone(&body), cfg, now);
+    Some(body)
+}
+
+fn attach_body(
+    path: &Path,
+    meta: &FileMeta,
+    body: Arc<Bytes>,
+    cfg: OpenFileCacheConf,
+    now: Instant,
+) {
+    let map = file_cache();
+    if let Some(mut entry) = map.get_mut(path) {
+        if entry.meta.etag == meta.etag {
+            if !reserve_body(body.len()) {
+                return;
+            }
+            if let Some(old) = entry.body.replace(body) {
+                CACHED_BYTES.fetch_sub(old.len(), Ordering::Relaxed);
+            }
+            entry.last_used = now;
+            return;
+        }
+    }
+    store(path, meta, Some(body), cfg, now);
+}
+
+fn reserve_body(len: usize) -> bool {
+    loop {
+        let current = CACHED_BYTES.load(Ordering::Relaxed);
+        if current + len > BODY_CACHE_BUDGET {
+            return false;
+        }
+        if CACHED_BYTES
+            .compare_exchange(current, current + len, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+fn store(
+    path: &Path,
+    meta: &FileMeta,
+    body: Option<Arc<Bytes>>,
+    cfg: OpenFileCacheConf,
+    now: Instant,
+) {
+    let map = file_cache();
+    if map.len() >= cfg.max_entries {
+        map.retain(|_, entry| {
+            let keep = entry.last_used.elapsed() < cfg.inactive;
+            if !keep {
+                release_body(entry);
+            }
+            keep
+        });
+        if map.len() >= cfg.max_entries {
+            return;
+        }
+    }
+    if let Some((_, old)) = map.remove(path) {
+        release_body(&old);
+    }
+    let body = match body {
+        Some(body) if reserve_body(body.len()) => Some(body),
+        _ => None,
+    };
+    map.insert(
+        path.to_path_buf(),
+        CachedFile {
+            meta: meta.clone(),
+            body,
+            expires: now + cfg.valid,
+            last_used: now,
+        },
+    );
+}
+
 
 pub async fn serve(
     req: &mut ReqState,
@@ -50,14 +230,13 @@ pub async fn serve(
         return error_page_body(404);
     };
 
-    let meta = match tokio::fs::metadata(&path).await {
-        Ok(m) => m,
-        Err(_) => return error_page_body(404),
+    let Some(meta) = inspect(&path, scope).await else {
+        return error_page_body(404);
     };
-    if meta.is_dir() {
+    if meta.is_dir {
         return serve_dir(req, &raw_path, &path, scope, types, default_type).await;
     }
-    serve_file(req, &path, &meta, types, default_type).await
+    serve_file(req, &path, &meta, types, default_type, scope).await
 }
 
 /// Serve a directory: redirect to a trailing-slash URI, then index or autoindex.
@@ -87,9 +266,9 @@ pub async fn serve_dir(
         .unwrap_or_else(|| vec!["index.html".to_string()]);
     for name in index {
         let candidate = path.join(&name);
-        if let Ok(m) = tokio::fs::metadata(&candidate).await {
-            if m.is_file() {
-                return serve_file(req, &candidate, &m, types, default_type).await;
+        if let Some(meta) = inspect(&candidate, scope).await {
+            if !meta.is_dir {
+                return serve_file(req, &candidate, &meta, types, default_type, scope).await;
             }
         }
     }
@@ -102,13 +281,14 @@ pub async fn serve_dir(
 pub async fn serve_file(
     req: &ReqState,
     path: &Path,
-    meta: &std::fs::Metadata,
+    meta: &FileMeta,
     types: &HashMap<String, String>,
     default_type: &str,
+    scope: &ScopeConf,
 ) -> Response<RixBody> {
-    let len = meta.len();
-    let modified = meta.modified().ok();
-    let etag = http_util::etag_for(meta);
+    let len = meta.len;
+    let modified = meta.modified;
+    let etag = meta.etag.clone();
 
     // Conditional requests
     if let Some(inm) = req.header_str("if-none-match") {
@@ -139,20 +319,29 @@ pub async fn serve_file(
     };
     let body_len = if len == 0 { 0 } else { end - start + 1 };
 
-    let file = match tokio::fs::File::open(path).await {
-        Ok(f) => f,
-        Err(_) => return error_page_body(404),
-    };
-    let mut file = file;
-    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-        return error_page_body(500);
-    }
-    let reader = file.take(body_len);
     let body: RixBody = if req.method == http::Method::HEAD {
         full(Bytes::new())
+    } else if let Some(cached) = load_body(path, meta, scope).await {
+        let slice = if start == 0 && body_len == len {
+            (*cached).clone()
+        } else {
+            Bytes::copy_from_slice(&cached[start as usize..=end as usize])
+        };
+        full(slice)
     } else {
+        let file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(_) => return error_page_body(404),
+        };
+        let mut file = file;
+        if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return error_page_body(500);
+        }
+        let reader = file.take(body_len);
         http_body_util::BodyExt::boxed(http_body_util::BodyExt::map_err(
-            StreamBody::new(ReaderStream::new(reader).map_ok(http_body::Frame::data)),
+            StreamBody::new(
+                ReaderStream::with_capacity(reader, STREAM_CHUNK).map_ok(http_body::Frame::data),
+            ),
             |e| Box::new(e) as super::body::BoxError,
         ))
     };
@@ -178,6 +367,10 @@ pub async fn serve_file(
         CONTENT_LENGTH,
         HeaderValue::from_str(&body_len.to_string()).unwrap(),
     );
+    resp.extensions_mut().insert(StaticCacheKey {
+        path: path.to_path_buf(),
+        etag,
+    });
     resp
 }
 
@@ -259,7 +452,7 @@ fn escape(s: &str) -> String {
 /// Try files in order; returns `(found_path, status_override)` or an internal
 /// redirect target.
 pub enum TryFilesResult {
-    File(PathBuf),
+    File(PathBuf, FileMeta),
     Dir(PathBuf),
     Redirect(String),
     Status(u16),
@@ -309,29 +502,25 @@ pub async fn try_files(
                 .unwrap_or_else(|| vec!["index.html".to_string()]);
             for name in index {
                 let cand = fs_path.join(&name);
-                if tokio::fs::metadata(&cand)
-                    .await
-                    .map(|m| m.is_file())
-                    .unwrap_or(false)
-                {
-                    return TryFilesResult::File(cand);
+                if let Some(meta) = inspect(&cand, scope).await {
+                    if !meta.is_dir {
+                        return TryFilesResult::File(cand, meta);
+                    }
                 }
             }
             // A directory match without an index file: let the static module
             // issue the trailing-slash redirect or render autoindex.
-            if tokio::fs::metadata(&fs_path)
+            if inspect(&fs_path, scope)
                 .await
-                .map(|m| m.is_dir())
+                .map(|m| m.is_dir)
                 .unwrap_or(false)
             {
                 return TryFilesResult::Dir(fs_path);
             }
-        } else if tokio::fs::metadata(&fs_path)
-            .await
-            .map(|m| m.is_file())
-            .unwrap_or(false)
-        {
-            return TryFilesResult::File(fs_path);
+        } else if let Some(meta) = inspect(&fs_path, scope).await {
+            if !meta.is_dir {
+                return TryFilesResult::File(fs_path, meta);
+            }
         }
     }
     TryFilesResult::None
