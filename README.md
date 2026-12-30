@@ -1,8 +1,72 @@
 # RIX
 
+**你的 nginx.conf，不用改一行，跑在 Rust 上。**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
+
+HTTP/1.1 · h2 · h2c · HTTP/3 同端口 ｜ 内置 ACME 自动证书 ｜ 插件可扩展配置语法 ｜ MIT
+
 用 Rust 实现的 nginx 兼容 Web 服务器与反向代理。
 
-RIX 目标是在**配置兼容 nginx** 的前提下，提供静态托管、虚拟主机、HTTP/1.1、HTTP/2、HTTP/3、GZip、反向代理、负载均衡、限流、访问控制、防盗链、WebSocket、TCP/UDP 四层代理、非阻塞日志轮转，以及基于动态库的第三方插件接口。
+## 30 秒试一下
+
+```bash
+# 拿你现有的 nginx.conf 校验一遍（不会启动服务）
+rix -c /etc/nginx/nginx.conf -t
+
+# 校验通过就跑起来
+rix -c /etc/nginx/nginx.conf
+```
+
+Docker：
+
+```bash
+docker run --rm -p 8080:8080 \
+  -v "$PWD/nginx.conf:/etc/rix/nginx.conf:ro" \
+  ghcr.io/kingecg/rix:latest -c /etc/rix/nginx.conf
+```
+
+从源码：
+
+```bash
+cargo build --workspace --release
+./target/release/rix -c examples/nginx.conf
+```
+
+## 为什么是它
+
+- **零迁移**：`main/http/server/location/upstream/stream/map` 上下文、`include` 通配、变量展开、`rewrite`、`return`、`try_files`、`error_page` 全按 nginx 语义实现。不需要把配置翻译成 TOML 或 YAML。
+- **协议不缺课**：`h2c` 走 prior-knowledge 与 HTTP/1.1 同端口共存；HTTP/3 不需要单独构建或打补丁。TLS 1.2/1.3 + SNI + ALPN。
+- **HTTPS 不用 certbot**：`autossl 30;` 一行指令完成 ACME（HTTP-01）签发与续期。首次签发前用自签占位证书保证监听可用，签发成功后热替换证书槽，**不重启**。
+- **模块不用写 C**：版本化 C ABI + Rust SDK。插件不仅能挂 `on_request`/`on_response` 钩子，还能**声明并处理自己的配置指令**（`myswitch on;` 这类），在启动、`SIGHUP` 重载和 `rix -t` 时被调用。
+
+## 现在能用吗
+
+**实验阶段（v0.1.x），不要用它替代生产环境的 nginx。**
+
+协议与运维语义已对齐 nginx，测试覆盖静态文件、gzip、Range、条件请求、认证、限流、413、负载均衡、sticky、WebSocket、TCP/UDP 代理、插件、HTTP/2、HTTP/3、热重载、日志轮转。已知限制包括：
+
+- 不支持 `fastcgi`、`uwsgi`、`proxy_cache`、动态 upstream API
+- 限流为进程内计数，未实现跨 worker 共享内存 zone
+- HTTP/2 Extended CONNECT（RFC 8441）未实现，h2 下 WebSocket 握手会失败——为该 server 去掉 `listen ... http2` 即可回退 HTTP/1.1
+- 插件 ABI 为同步调用，插件内不应执行阻塞 IO
+- 监听地址变更需要重启
+
+完整清单见 [已知限制](#已知限制)。
+
+## 和同类项目的区别
+
+| | 配置格式 | HTTP/3 | 配置热重载 | 插件扩展配置语法 |
+|---|---|---|---|---|
+| **RIX** | nginx.conf | ✅ | ✅ | ✅ |
+| nginx | nginx.conf | 需打补丁 | ✅ | C 模块 |
+| ruxen | nginx.conf | ❌ | ❌ | ❌ |
+| bext | TOML | — | — | — |
+
+> 同类项目状态可能变化，请以各自仓库为准，欢迎提 issue 修正本表。
+
+---
 
 ## 特性
 

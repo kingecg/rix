@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            zig: true
+            archive: tar.gz
+            experimental: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            zig: true
+            archive: tar.gz
+            experimental: false
+          - target: x86_64-pc-windows-gnullvm
+            os: ubuntu-latest
+            zig: true
+            archive: zip
+            experimental: false
+          - target: aarch64-pc-windows-gnullvm
+            os: ubuntu-latest
+            zig: true
+            archive: zip
+            experimental: false
+          - target: aarch64-apple-darwin
+            os: macos-14
+            zig: false
+            archive: tar.gz
+            experimental: true
+          - target: x86_64-apple-darwin
+            os: macos-13
+            zig: false
+            archive: tar.gz
+            experimental: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Setup zig (used as cross linker)
+        if: matrix.zig
+        run: |
+          set -eu
+          mkdir -p "$HOME/zig"
+          tar -xf .workflow/zig-x86_64-linux-0.17.1.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: Install cargo-zigbuild
+        if: matrix.zig
+        run: cargo install --locked cargo-zigbuild --version 0.25.1
+
+      - name: Build
+        shell: bash
+        run: |
+          set -eu
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            case "${{ matrix.target }}" in
+              *linux*) ZT="${{ matrix.target }}.2.17" ;;
+              *)       ZT="${{ matrix.target }}" ;;
+            esac
+            cargo zigbuild --release --locked --target "$ZT" -p rix
+            cargo zigbuild --release --locked --target "$ZT" -p rix-mod-hello -p rix-mod-autossl \
+              || echo "::warning::dynamic modules failed for ${{ matrix.target }}"
+          else
+            cargo build --release --locked --target "${{ matrix.target }}" -p rix
+            cargo build --release --locked --target "${{ matrix.target }}" -p rix-mod-hello -p rix-mod-autossl \
+              || echo "::warning::dynamic modules failed for ${{ matrix.target }}"
+          fi
+
+      - name: Package
+        shell: bash
+        run: |
+          set -eu
+          T="${{ matrix.target }}"
+          OUT="target/$T/release"
+          STAGE="rix-$T"
+          mkdir -p "$STAGE/modules"
+          case "$T" in
+            *windows*) cp "$OUT/rix.exe" "$STAGE/"; P=""; E="dll" ;;
+            *apple*)   cp "$OUT/rix" "$STAGE/";     P="lib"; E="dylib" ;;
+            *)         cp "$OUT/rix" "$STAGE/";     P="lib"; E="so" ;;
+          esac
+          for m in hello autossl; do
+            f="$OUT/${P}rix_mod_$m.$E"
+            if [ -f "$f" ]; then cp "$f" "$STAGE/modules/"; fi
+          done
+          cp LICENSE README.md "$STAGE/"
+          case "${{ matrix.archive }}" in
+            zip)    zip -qr "rix-$T.zip" "$STAGE" ;;
+            tar.gz) tar -czf "rix-$T.tar.gz" "$STAGE" ;;
+          esac
+          ls -lh rix-$T.*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rix-${{ matrix.target }}
+          path: |
+            rix-${{ matrix.target }}.tar.gz
+            rix-${{ matrix.target }}.zip
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lh artifacts/
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          draft: false
+          prerelease: false
