@@ -3,6 +3,8 @@
 **你的 nginx.conf，不用改一行，跑在 Rust 上。**
 
 [![CI](https://github.com/kingecg/rix/actions/workflows/ci.yml/badge.svg)](https://github.com/kingecg/rix/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/xrix.svg)](https://crates.io/crates/xrix)
+[![docs.rs](https://docs.rs/xrix/badge.svg)](https://docs.rs/xrix)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
 

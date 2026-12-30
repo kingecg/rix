@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "xrix"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "rix-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "rix-log"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "rix-core",
@@ -1422,11 +1422,11 @@ dependencies = [
 
 [[package]]
 name = "rix-plugin-api"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "rix-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arc-swap",
