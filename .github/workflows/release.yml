@@ -40,16 +40,9 @@ jobs:
             zig: true
             archive: zip
             experimental: false
-          - target: aarch64-apple-darwin
-            os: macos-14
-            zig: false
-            archive: tar.gz
-            experimental: true
-          - target: x86_64-apple-darwin
-            os: macos-13
-            zig: false
-            archive: tar.gz
-            experimental: true
+          # macOS 目标暂不纳入自动发布：GitHub 免费额度的 macOS runner
+          # 长期排队拿不到机器，会让整个 release 卡在 queued 永不完成。
+          # 需要 macOS 二进制时，请在 macOS 上自行 `cargo build --release`。
 
     steps:
       - uses: actions/checkout@v4
