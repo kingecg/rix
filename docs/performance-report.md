@@ -2,8 +2,9 @@
 
 - 测试日期：2026-12-30
 - 被测版本：RIX 0.1.0（`x86_64-unknown-linux-gnu`，release 构建）
-- 测试场景：静态文件服务（`examples/nginx.conf`，监听 `:8080`）
-- 压测工具：`scripts/bench.sh`（本机未安装 `wrk`，回退到内置 Python asyncio 客户端）
+- 基线：nginx 1.24.0（Ubuntu 24.04 软件包），同机同配置静态站点
+- 测试场景：静态文件服务（`examples/nginx.conf` / 等价 nginx 配置，监听 `:8080` / `:8081`）
+- 压测工具：`wrk 4.1.0`（keep-alive，主口径）、Python asyncio 短连接客户端（辅助口径）
 
 ## 1. 测试环境
 
@@ -14,77 +15,175 @@
 | 操作系统 | Linux 5.15.120 x86_64 |
 | 工具链 | rustc 1.92.0 / cargo 1.92.0 |
 | 构建参数 | `profile.release`：`opt-level=3`、`lto=thin`、`codegen-units=1` |
-| 可执行文件 | `target/release/rix`，12 MiB |
-| 服务端配置 | `worker_processes auto`（2 进程/线程）、`keepalive_timeout 65s`、`gzip on`（`gzip_min_length 256`、`comp_level 5`） |
-| 压测客户端 | Python 3.14.11，asyncio，每请求新建 TCP 连接（`Connection: close`） |
+| RIX 可执行文件 | `target/release/rix`，12 MiB |
+| 服务端配置 | `worker_processes auto`（2 线程/进程）、`keepalive_timeout 65s`、`keepalive_requests 1000`、`gzip on`（`gzip_min_length 256`、`comp_level 5`） |
+| nginx 配置 | `worker_processes auto`（2 worker）、`keepalive_timeout 65s`、`sendfile on`、gzip 参数同上，见附录 |
 
 ## 2. 测试方法
 
-1. `cargo build --release -p rix` 构建，`./target/release/rix -t -c examples/nginx.conf` 校验配置通过。
-2. `./target/release/rix -c examples/nginx.conf` 启动，`curl` 确认 `/health`、`/index.html`、`/assets/app.js` 均返回 200。
-3. 每个场景先以 8 并发预热 2 s，再按目标并发连续压测 5 s，记录总请求数、成功率与 RPS。
-4. 并发梯度取 32 / 64 / 128，另测 `/index.html`（309 B）与 `/health`（`return 200 "ok\n"`，3 B）作为对照。
-
-响应体大小：`/assets/app.js` 755 B（启用 gzip 时以 `content-encoding: gzip` + `transfer-encoding: chunked` 返回）。
+1. `cargo build --release -p rix` 构建；`rix -t -c examples/nginx.conf` 校验配置。
+2. 两个服务分别启动、顺序压测，避免互相争抢 CPU；每轮 `wrk -t2 -c<N> -d10s --latency`（keep-alive），记录 Requests/sec 与 p50/p99。
+3. 辅助口径：Python asyncio 客户端每请求新建连接（`Connection: close`），5 s 一轮，用于和上一版报告的数据衔接。
+4. 场景：`/assets/app.js`（755 B，并发 32/64/128）、`/index.html`（309 B）、`/health`（`return 200 "ok\n"`）、gzip 响应（`app.js` + `Accept-Encoding: gzip`）、1 MiB 大文件（`big.bin`，并发 32）。
+5. 归因实验：RIX 关闭 `access_log`、关闭 `gzip` 各测一轮；同时采样服务端 CPU 时间与 RSS。
 
 ## 3. 测试结果
 
-| 场景 | 并发 | 请求数 | 失败数 | RPS |
+### 3.1 keep-alive（wrk，主口径）
+
+| 场景 | 并发 | RIX RPS | nginx RPS | RIX / nginx |
 | --- | --- | --- | --- | --- |
-| `/assets/app.js` | 32 | 33606 | 0 | 6721.2 |
-| `/assets/app.js` | 32 | 38622 | 0 | 7724.4 |
-| `/assets/app.js` | 64 | 39707 | 0 | 7941.4 |
-| `/assets/app.js` | 64 | 37367 | 0 | 7473.4 |
-| `/assets/app.js` | 128 | 42734 | 0 | 8546.8 |
-| `/assets/app.js` | 128 | 40981 | 0 | 8196.2 |
-| `/index.html` | 32 | 37461 | 0 | 7492.2 |
-| `/health` | 32 | 42945 | 0 | 8589.0 |
+| `/assets/app.js` 755 B | 32 | 31 866 | 78 693 | 40.5% |
+| `/assets/app.js` 755 B | 64 | 30 223 | 77 959 | 38.8% |
+| `/assets/app.js` 755 B | 128 | 28 829 | 76 579 | 37.6% |
+| `/index.html` 309 B | 64 | 26 835 | 74 851 | 35.9% |
+| `/health`（直接 return） | 64 | 65 965 | 150 260 | 43.9% |
+| `app.js` + gzip | 64 | 16 429 | 47 957 | 34.3% |
+| `big.bin` 1 MiB | 32 | 753（≈753 MiB/s） | 9 157（≈8.9 GiB/s） | 8.2% |
 
-汇总：表中场景合计 313 423 个请求，另有 11 837 次预热请求，失败数为 0。
+延迟（p50 / p99）：
 
-按并发的均值：32 并发约 7.2k RPS，64 并发约 7.7k RPS，128 并发约 8.3k RPS。
+| 场景 | RIX | nginx |
+| --- | --- | --- |
+| `app.js` c32 | 0.91 ms / 3.17 ms | 0.37 ms / 4.14 ms |
+| `app.js` c64 | 1.94 ms / 5.80 ms | 0.71 ms / 6.48 ms |
+| `app.js` c128 | 4.11 ms / 11.39 ms | 1.55 ms / 6.64 ms |
+| `/health` c64 | 0.91 ms / 2.45 ms | 0.41 ms / 7.40 ms |
+| `app.js` gzip c64 | 3.82 ms / 9.02 ms | 1.29 ms / 3.17 ms |
+| `big.bin` c32 | 40.55 ms / 75.48 ms | 1.81 ms / 5.00 ms |
 
-## 4. 服务端资源占用
+所有轮次均为 0 socket error、无非 2xx 响应。
 
-在 128 并发、约 5 s 的压测轮次中采样主进程：
+### 3.2 短连接（Python 客户端，辅助口径）
 
-| 指标 | 数值 |
-| --- | --- |
-| 空闲 RSS | 8.4 MiB |
-| 压测峰值 RSS | 17.7 MiB |
-| CPU 时间 | 5.16 s 墙钟内消耗 2.94 s CPU |
-| CPU 利用率 | 约 57% 单核（约 0.57 core） |
+| 场景 | RIX RPS | nginx RPS |
+| --- | --- | --- |
+| `app.js` c32 | 7 055 | 8 913 |
+| `app.js` c128 | 7 816 | 9 832 |
+| `/health` c32 | 8 000 | 11 156 |
 
-## 5. 结果分析
+该口径下客户端自身是瓶颈（单进程 + GIL，上限约 1 万 RPS），两台服务器的差距被压缩到 25%–40%，不能用来判断服务端上限；上一版报告据此得出的“服务端未饱和”结论只对短连接客户端成立。
 
-1. **吞吐随并发上升但增幅收窄**：32 → 64 → 128 并发仅从约 7.2k 提升到约 8.3k RPS，而服务端只用到约 0.57 个核，说明瓶颈在压测客户端（Python GIL + 每请求 TCP 握手），而非 RIX 本身。
-2. **稳定性良好**：从 2 s 预热到 128 并发持续压测，全程无失败、无非 200 响应，服务端未出现重启或报错。
-3. **小文件路径开销低**：`/health`（直接 `return`）与 755 B 静态文件、309 B `index.html` 的吞吐处于同一量级（7.5k ~ 8.6k RPS），说明静态文件读取与响应构造不是主要开销。
-4. **gzip 生效**：带 `Accept-Encoding: gzip` 请求 `app.js` 时返回 `content-encoding: gzip`，以 chunked 传输且不再携带强 `ETag`，与未压缩响应（带 `etag`、`content-length`）区分开。
+### 3.3 资源占用
+
+| 指标 | RIX | nginx |
+| --- | --- | --- |
+| 压测峰值 RSS | 13.8 MiB | 15.1 MiB（master + 2 worker） |
+| 进程/线程数（压测中） | 1 进程 / 107 线程 | 3 进程 / 各 1 线程 |
+| `app.js` c64 吞吐 / CPU | 30 525 RPS / 1.29 core（≈42 µs/请求） | 76 547 RPS / 0.90 core（≈11.8 µs/请求） |
+| `/health` c64 吞吐 / CPU | 78 807 RPS / 1.02 core（≈12.9 µs/请求） | 153 128 RPS / 0.87 core（≈5.7 µs/请求） |
+| `/health` 关闭访问日志 | 100 080 RPS / 1.11 core | — |
+
+CPU 为压测窗口内 `/proc/<pid>/stat` 的 utime+stime 增量除以墙钟；压测端与服务端共享 2 核，采样存在 ±10% 量级噪声。
+
+### 3.4 归因实验（RIX，keep-alive，c64）
+
+| 变体 | `app.js` RPS | `/health` RPS |
+| --- | --- | --- |
+| 默认（access_log + gzip） | 30 223 | 65 965 |
+| 关闭 `access_log` | 30 209 | 104 354 |
+| 关闭 `gzip`（请求不带 `Accept-Encoding`） | 33 573 | — |
+| 关闭 `gzip`，但请求带 `Accept-Encoding` | 31 272 | — |
+| 默认配置，请求带 `Accept-Encoding`（压缩） | 16 429 | — |
+
+## 4. 结果分析
+
+1. **小文件吞吐约为 nginx 的 36%–44%，差距稳定在 2.3×–2.8×**。按每请求 CPU 折算，RIX 静态文件约 42 µs/请求，nginx 约 12 µs/请求，相差 3.5 倍；RIX 在 30.5k RPS 时已占用 1.29 核（共 2 核），属于 CPU 受限。
+2. **并发越高，RIX 越吃亏**：32 → 128 并发时吞吐从 31.9k 降到 28.8k，p99 从 3.17 ms 涨到 11.39 ms；nginx 在三档并发下基本持平。说明 RIX 缺少 CPU 余量，排队随并发放大（压测端与服务端同机也放大了这一效应）。
+3. **大文件是最大短板**：1 MiB 场景只有 753 RPS（≈753 MiB/s），nginx 为 9 157 RPS（≈8.9 GiB/s），相差 12 倍。nginx 走 `sendfile` 零拷贝；RIX 的 [static_file.rs](file:///workspace/crates/rix-server/src/http/static_file.rs#L142-L158) 每请求 `tokio::fs::File::open` + `metadata` + `ReaderStream`，经由阻塞线程池并做用户态缓冲区拷贝，压测期间线程数涨到 107 个也与 `tokio::fs` 的 `spawn_blocking` 行为一致。
+4. **访问日志是固定成本，但不是静态文件的主因**：关闭 `access_log` 后 `/health` 从 66.0k 涨到 104.4k（+58%），而 `app.js` 几乎不变（30.2k）；说明日志格式化/入队在轻量响应上占比很高，被文件 IO 成本掩盖。
+5. **gzip 路径偏慢**：压缩响应 16.4k，未压缩同场景约 31.3k，压缩成本约 2×；nginx 压缩 48.0k、未压缩 78.0k，成本约 1.6×。RIX 每请求重新压缩，无压缩结果缓存。
+6. **内存不是瓶颈**：双方 RSS 都在 14–15 MiB，RIX 的差异主要在 CPU 与系统调用次数，而非内存。
+
+## 5. 性能改进路线
+
+按“预期收益 / 改动代价”排序，所有预期收益均以本机 keep-alive 数据为参照，落地后需用第 7 节命令复测。
+
+| 优先级 | 改进项 | 现状依据 | 预期收益 | 验证方式 |
+| --- | --- | --- | --- | --- |
+| P0 | 静态文件零拷贝（`sendfile`/`splice`，Linux 下直接 fd→socket） | 1 MiB 场景 753 MiB/s vs nginx 8.9 GiB/s；每请求 4 KiB 分块拷贝 | 大文件吞吐量提升一个数量级，小文件减少一次拷贝与上下文切换 | `big.bin` c32 ≥ 3 GiB/s |
+| P0 | 文件缓存（`open_file_cache` 等价物：缓存 fd、size/mtime、ETag、Content-Type） | 每请求至少 3 次文件 syscall，且 `open` 走阻塞线程池（压测 107 线程） | 静态文件每请求 CPU 从 42 µs 向 20 µs 收敛 | `app.js` c64 ≥ 50k RPS |
+| P0 | 去掉热路径上的 `spawn_blocking`（改用 async fd + `pread`/`io_uring`） | 同上；线程数随负载膨胀 | 降低调度与上下文切换成本，抑制高并发下 p99 恶化 | c128 p99 ≤ 6 ms |
+| P1 | 降每请求固定开销：`accept` 前避免逐连接 `local_addr()` syscall、减少 `ArcSwap::load_full` 与头部格式化分配 | `/health` 12.9 µs/请求 vs nginx 5.7 µs | 轻量响应吞吐提升 30%+，为静态文件释放 CPU | `/health` c64 ≥ 110k RPS |
+| P1 | 访问日志惰性化：按需渲染、批量格式化、避免每请求字符串拼接 | 关日志后 `/health` +58% | 至少回收轻量场景 20% 的 CPU | 同 3.4 节实验对比 |
+| P1 | gzip 结果缓存（按 ETag/mtime 缓存压缩体）与更快压缩后端（zlib-ng 等） | 压缩成本约 2×，nginx 约 1.6×，且 RIX 无缓存 | gzip 场景向 30k RPS 靠拢 | `app.js` gzip c64 ≥ 25k RPS |
+| P1 | 并发伸缩性排查：确认吞吐随并发下降的根因（日志通道、单 accept 任务、锁竞争），必要时采用 `SO_REUSEPORT` 多 worker 进程 | 32→128 并发吞吐 -9%，nginx 持平 | 让 c128 吞吐不低于 c32 | 三档并发吞吐差 ≤ 5% |
+| P2 | TLS/HTTP2/HTTP3 基线：会话复用、ALPN、h2 多路复用、0-RTT | 本次未覆盖 | 补齐后才知道加密路径差距 | 新增 `wrk --tls` / `h2load` 场景 |
+| P2 | 建立回归基准：把 3.1 节关键场景纳入 CI 或定期任务并设阈值 | 目前无性能回归门禁 | 防止后续优化回退 | CI 任务阈值 ≥ 基线 80% |
+
+建议顺序：先做 P0 的三项（零拷贝、文件缓存、去掉阻塞池），它们直接针对 12× 大文件差距和 42 µs/请求的主要构成；随后用 P1 压缩固定开销，再补 P2 的加密路径基线与回归门禁。
 
 ## 6. 局限
 
-- 压测客户端为 Python asyncio 回退实现，每请求新建 TCP 连接且受 GIL 限制，数值偏保守，也无法给出 p50/p99 延迟分位数。
-- 测试机为 2 vCPU 共享环境，绝对值仅适合本机横向对比，不宜直接作为生产容量依据。
-- 本机未安装 nginx，未在同一机器上采集 nginx 基线。
-- 未覆盖 HTTPS、HTTP/2、HTTP/3、反向代理与 WebSocket 等路径，这些场景的开销会高于静态文件。
+- 2 vCPU 共享虚机，压测端与服务端同机竞争 CPU；绝对值与倍率都会受调度噪声影响，结论应看相对关系而非精确数值。
+- nginx 基线配置为手工对齐（keepalive、gzip 参数、日志、`sendfile`），未逐条验证所有指令语义等价。
+- 大文件场景为 1 MiB 且完全命中 page cache，代表热缓存下的拷贝开销，不代表冷启动/磁盘受限场景。
+- 未覆盖 TLS、HTTP/2、HTTP/3、反向代理、WebSocket、stream 代理等路径。
+- 短连接口径受 Python 客户端限制，仅作衔接参考。
 
 ## 7. 复现步骤
 
 ```bash
 cargo build --release -p rix
-./target/release/rix -c examples/nginx.conf
+./target/release/rix -c examples/nginx.conf            # RIX :8080
 
-# 另开终端
-./scripts/bench.sh http://127.0.0.1:8080/assets/app.js 5 32
-./scripts/bench.sh http://127.0.0.1:8080/assets/app.js 5 128
+# 基线（配置文件见附录）
+nginx -c /tmp/nginx-bench/nginx.conf -p /tmp/nginx-bench   # nginx :8081
+
+# keep-alive
+wrk -t2 -c64 -d10s --latency http://127.0.0.1:8080/assets/app.js
+wrk -t2 -c64 -d10s --latency http://127.0.0.1:8081/assets/app.js
+
+# 大文件场景：另起一个 server（root 指向 /tmp/bench-html），端口 8080/8081 之外的 8084
+mkdir -p /tmp/bench-html/assets
+head -c 1048576 /dev/urandom > /tmp/bench-html/assets/big.bin
+wrk -t2 -c32 -d10s --latency http://127.0.0.1:8084/assets/big.bin
+
+# 短连接（Python 客户端，来自 scripts/bench.sh 的回退实现）
+python3 bench_py.py http://127.0.0.1:8080/assets/app.js 5 32
 ```
 
-安装 `wrk` 后脚本会自动改用 `wrk -t<c> -c<c> -d<5>s`，得到更精确的延迟统计。
+## 附录：nginx 基线配置（节选）
 
-## 8. 后续建议
+```nginx
+worker_processes auto;
+events { worker_connections 4096; }
+http {
+    keepalive_timeout 65s;
+    keepalive_requests 1000;
+    server_tokens off;
+    default_type application/octet-stream;
+    sendfile on;
 
-1. 在压测机安装 `wrk`，补充 p50/p90/p99 延迟与 keep-alive 复用场景的数据。
-2. 同机部署 nginx 作为基线，对相同静态文件做对照。
-3. 增加 TLS、HTTP/2、反向代理等场景的压测，形成完整性能画像。
-4. 若需要更高吞吐结论，应提高压测端配置（多进程/多机施压），避免客户端成为瓶颈。
+    types {
+        text/html html htm;
+        text/css css;
+        application/javascript js;
+        application/json json;
+        image/png png;
+        image/svg+xml svg;
+        text/plain txt;
+    }
+
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml;
+    gzip_min_length 256;
+    gzip_comp_level 5;
+    gzip_vary on;
+
+    server {
+        listen 8081;
+        root /workspace/examples/html;
+        index index.html index.htm;
+
+        location / { try_files $uri $uri/ =404; }
+        location /assets/ {
+            expires 1h;
+            add_header Cache-Control "public, max-age=3600";
+        }
+        location = /health { return 200 "ok\n"; }
+    }
+}
+```
+
+大文件对比另起一个 `server` 块：`listen 8082; root /tmp/bench-html;`，其余参数相同。
