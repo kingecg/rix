@@ -80,10 +80,14 @@ http {{
     )
     .unwrap();
     signal(srv.pid(), "USR1");
-    assert_eq!(get(port, "/second").status, 200);
-
+    // SIGUSR1 is handled asynchronously: a request issued right after `kill`
+    // may still be logged to the renamed file before the writer thread swaps
+    // its descriptor. Keep sending requests until one lands in the new file.
     wait_until(
-        || srv.log("logs/access.log").contains("GET /second"),
+        || {
+            assert_eq!(get(port, "/second").status, 200);
+            srv.log("logs/access.log").contains("GET /second")
+        },
         "access log reopened",
     );
     assert!(srv.log("logs/access.log.old").contains("GET /first"));
