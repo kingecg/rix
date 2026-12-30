@@ -3,6 +3,8 @@ name = "rix-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "RIX core: nginx-compatible configuration parser, model, variables and utilities"
 
 [dependencies]

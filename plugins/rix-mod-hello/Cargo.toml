@@ -3,6 +3,8 @@ name = "rix-mod-hello"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Example RIX third-party module built as a dynamic library"
 
 [lib]

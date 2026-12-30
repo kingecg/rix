@@ -3,6 +3,8 @@ name = "rix-mod-autossl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "RIX module: `autossl` directive for automatic ACME certificates"
 
 [lib]

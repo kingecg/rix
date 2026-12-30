@@ -3,6 +3,8 @@ name = "rix-log"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "RIX logging: non-blocking access log sinks with rotation"
 
 [dependencies]

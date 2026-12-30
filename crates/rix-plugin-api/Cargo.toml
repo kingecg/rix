@@ -3,6 +3,8 @@ name = "rix-plugin-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "RIX third-party module ABI (C) and Rust SDK"
 
 [lib]

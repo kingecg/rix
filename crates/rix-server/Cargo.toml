@@ -3,6 +3,8 @@ name = "rix-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "RIX runtime: HTTP/1.1, HTTP/2, HTTP/3, proxy, load balancing, stream"
 
 [dependencies]

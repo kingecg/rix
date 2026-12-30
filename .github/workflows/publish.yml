@@ -43,7 +43,10 @@ jobs:
         shell: bash
         run: |
           set -eu
-          for c in rix-core rix-plugin-api rix-log rix-server xrix; do
+          # 只有不依赖工作区内部 crate 的包才能在这里完整打包：
+          # cargo package 会把 path 依赖替换成 registry 版本并解析，
+          # 而 rix-core / rix-plugin-api 发布之前，依赖它们的包必然解析失败。
+          for c in rix-core rix-plugin-api; do
             echo "==> package $c"
             cargo package --locked --no-verify -p "$c"
           done
@@ -51,12 +54,43 @@ jobs:
           echo "==> 生成的包与体积"
           ls -lh target/package/*.crate
           echo
-          echo "==> 最大的包是否超过 crates.io 的 10MB 上限"
-          find target/package -name '*.crate' -size +10M | while read -r f; do
-            echo "!! 超限: $f"
+          echo "==> 是否超过 crates.io 的 10MB 单包上限"
+          if find target/package -name '*.crate' -size +10M | grep -q .; then
+            find target/package -name '*.crate' -size +10M
+            echo "!! 存在超限的包"
             exit 1
-          done
+          fi
           echo "全部在 10MB 以内"
+
+      - name: 发布元数据检查
+        shell: bash
+        run: |
+          set -eu
+          # 检查每个待发布包的必填元数据，避免发出一个 crates.io 上信息残缺的包
+          cargo metadata --locked --no-deps --format-version 1 > /tmp/meta.json
+          fail=0
+          for c in rix-core rix-plugin-api rix-log rix-server xrix; do
+            ver=$(jq -r --arg n "$c" '.packages[] | select(.name==$n) | .version // ""' /tmp/meta.json)
+            if [ -z "$ver" ]; then
+              echo "!! $c 不在 workspace 中"
+              fail=1
+              continue
+            fi
+            echo "  $c v$ver"
+            for field in description license repository; do
+              val=$(jq -r --arg n "$c" --arg f "$field" \
+                '.packages[] | select(.name==$n) | .[$f] // ""' /tmp/meta.json)
+              if [ -z "$val" ]; then
+                echo "!! $c 缺少 $field"
+                fail=1
+              fi
+            done
+          done
+          if [ "$fail" != 0 ]; then
+            echo "元数据不完整，中止"
+            exit 1
+          fi
+          echo "元数据齐全"
 
       - name: 发布
         if: ${{ inputs.dry_run == false }}
