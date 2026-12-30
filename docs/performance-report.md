@@ -279,3 +279,23 @@ http {
 - gzip 吞吐提升约 1.7×，未压缩路径无变化，说明收益来自压缩实现本身。
 - 与 nginx 仍有约 1.5× 差距：nginx 使用 C 实现的 zlib，且分配/初始化路径更精简；继续逼近需要换成 zlib-ng（需 C 工具链）或复用压缩上下文，属可选优化。
 - 回归：`cargo test --workspace` 18 个目标全过（gzip 用例仍校验 `content-encoding`、gzip 魔数与解压后内容），`clippy -D warnings` 干净。
+
+## 附录 F：终态复测对照（RIX 快路径 / RIX 回退 / nginx）
+
+同机（2 vCPU）、同一份文件（`/tmp/bench-root`）、`wrk -t2 -d10s`，每档跑两轮取两次实测值；gzip 档 `gzip_min_length 256`、`gzip_types` 含 `text/javascript`（`.js` 的 MIME 为 `text/javascript`，若只写 `application/javascript` 则不会压缩）。
+
+| 场景 | RIX 快路径 | RIX 回退（hyper） | nginx | 快路径/nginx |
+| --- | --- | --- | --- | --- |
+| app.js 755B c64 | 82.99k / 82.47k | 83.68k / 79.94k | 89.73k / 90.27k | 92% |
+| index.html 309B c64 | 88.17k / 86.82k | 89.75k / 90.23k | 88.26k / 89.13k | 99% |
+| /health c64 | 106.72k / 105.98k | 105.10k / 104.93k | 127.57k / 127.67k | 83% |
+| app.js + gzip c64 | 32.59k / 33.53k | 32.52k / 32.83k | 53.13k / 52.90k | 62% |
+| 1 MiB c32 | 7.48 / 7.39 GB/s | 2.70 / 2.73 GB/s | 8.78 / 8.72 GB/s | 85% |
+| 线程数（大文件后） | 4 | 54 | — | — |
+| RSS | 11 MiB | 10 MiB | — | — |
+
+结论：
+
+- 快路径的收益集中在零拷贝大文件：1 MiB 从 2.7 GB/s 提到 7.4 GB/s（2.7×），线程数从 54 降到 4（不再走阻塞池分块读）。
+- 小文件三档（app.js / index.html / health）与 hyper 路径基本持平，此前 72k→82k 的差异在本机未复现，应视为噪声；报告相应口径以本表为准。
+- 与 nginx 的剩余差距有三处：`/health` 83%（每请求固定开销，两条 RIX 路径一致，瓶颈不在文件 I/O）、gzip 62%（压缩后端，见附录 E）、1 MiB 85%（`sendfile` 已生效，差距来自连接与策略开销）。
