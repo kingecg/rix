@@ -62,7 +62,7 @@ RIX 的目标是提供一个 **配置层面兼容 nginx** 的服务器实现：
 | FR-CFG-03 | M | 支持主配置上下文 `main`、`http`、`server`、`location`、`upstream`、`stream`、`map` |
 | FR-CFG-04 | M | 支持变量语法 `$name`、`${name}`，变量可用于日志格式、`proxy_set_header`、`add_header`、`rewrite`、限流 key 等 |
 | FR-CFG-05 | M | 指令继承遵循 nginx 语义：子上下文未声明时继承父上下文；数组类指令在声明层整体覆盖父层 |
-| FR-CFG-06 | M | `rix -t` 校验配置：语法错误必须报文件名与行号；未知/未实现指令给出警告清单，不阻断启动 |
+| FR-CFG-06 | M | `xrix -t` 校验配置：语法错误必须报文件名与行号；未知/未实现指令给出警告清单，不阻断启动 |
 | FR-CFG-07 | S | 支持 `-p prefix`、`-c file` 指定前缀与主配置路径；`-s reload|reopen|stop|quit` 控制运行中实例 |
 | FR-CFG-08 | S | 收到 `SIGHUP` 重载配置；`SIGUSR1` 重开日志文件（配合 logrotate）；`SIGQUIT` 优雅退出 |
 | FR-CFG-09 | C | 支持 `map` 指令（`$http_upgrade → $connection_upgrade` 场景） |
@@ -156,7 +156,7 @@ RIX 的目标是提供一个 **配置层面兼容 nginx** 的服务器实现：
 
 | 编号 | 级别 | 需求 |
 | --- | --- | --- |
-| FR-OPS-01 | M | 单二进制 + 配置文件运行；`rix -t` 配置校验、`rix -v` 版本信息 |
+| FR-OPS-01 | M | 单二进制 + 配置文件运行；`xrix -t` 配置校验、`xrix -v` 版本信息 |
 | FR-OPS-02 | M | 优雅退出：停止接受新连接，等待在途请求完成（可配超时） |
 | FR-OPS-03 | M | 重载不中断已有连接；监听地址变化需重启（文档明示） |
 | FR-OPS-04 | S | `$upstream_*` 变量可用于日志与插件，反映实际上游选择结果 |
@@ -225,7 +225,7 @@ RIX 的目标是提供一个 **配置层面兼容 nginx** 的服务器实现：
 
 发布前必须同时满足：
 
-1. `rix -t -c examples/conf/nginx.conf` 通过，且对未实现指令输出警告清单。
+1. `xrix -t -c examples/conf/nginx.conf` 通过，且对未实现指令输出警告清单。
 2. 附录 A 中所有 **M** 级指令在端到端测试中生效。
 3. 性能测试达到 4.1 中 M 级指标（同机 nginx 对比，误差 ±5%）。
 4. 配置重载、日志轮转、优雅退出在压测过程中执行不报错、不丢请求。

@@ -45,7 +45,7 @@ http {{
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            add_header X-Proxy-By rix always;
+            add_header X-Proxy-By xrix always;
         }}
 
         location /ws {{
@@ -76,7 +76,7 @@ fn load_balances_across_backends() {
     for _ in 0..6 {
         let r = get(port, "/api");
         assert_eq!(r.status, 200, "body: {}", r.text());
-        assert_eq!(r.header("x-proxy-by"), Some("rix"));
+        assert_eq!(r.header("x-proxy-by"), Some("xrix"));
         names.push(r.header("x-backend").unwrap_or("?").to_string());
     }
     assert!(b1.hits.load(std::sync::atomic::Ordering::Relaxed) > 0);

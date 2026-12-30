@@ -1,12 +1,15 @@
 [package]
-name = "rix"
+name = "xrix"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "RIX: nginx-compatible web server and reverse proxy written in Rust"
+description = "nginx-compatible web server and reverse proxy in Rust: run your existing nginx.conf, with HTTP/3 and built-in ACME"
+readme = "../../README.md"
+keywords = ["nginx", "web-server", "reverse-proxy", "http3", "acme"]
+categories = ["web-programming::http-server", "command-line-utilities"]
 
 [[bin]]
-name = "rix"
+name = "xrix"
 path = "src/main.rs"
 
 [dependencies]

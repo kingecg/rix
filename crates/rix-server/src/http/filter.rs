@@ -140,10 +140,10 @@ pub fn apply(
 
     let tokens = scope.server_tokens.unwrap_or(true);
     let value = if tokens {
-        HeaderValue::from_str(concat!("rix/", env!("CARGO_PKG_VERSION")))
-            .unwrap_or(HeaderValue::from_static("rix"))
+        HeaderValue::from_str(concat!("xrix/", env!("CARGO_PKG_VERSION")))
+            .unwrap_or(HeaderValue::from_static("xrix"))
     } else {
-        HeaderValue::from_static("rix")
+        HeaderValue::from_static("xrix")
     };
     resp.headers_mut().insert(SERVER, value);
 }

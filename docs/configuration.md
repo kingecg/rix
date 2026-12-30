@@ -11,13 +11,13 @@
 ## 1. 配置文件与命令行
 
 ```bash
-rix -c /etc/nginx/nginx.conf            # 指定主配置
-rix -c conf/nginx.conf -p /usr/local/rix  # 指定前缀（相对路径基于前缀解析）
-rix -c nginx.conf -g "worker_processes 2;" -g "error_log stderr;"  # 追加 main 级指令（可多次）
-rix -t -c nginx.conf                    # 只校验配置
-rix -t --check-files -c nginx.conf      # 校验并检查证书/私钥/密码文件
-rix -s reload|reopen|quit|stop -c ...   # 向运行中的实例发信号
-rix --build-info                        # 打印目标平台/构建信息
+xrix -c /etc/nginx/nginx.conf            # 指定主配置
+xrix -c conf/nginx.conf -p /usr/local/xrix  # 指定前缀（相对路径基于前缀解析）
+xrix -c nginx.conf -g "worker_processes 2;" -g "error_log stderr;"  # 追加 main 级指令（可多次）
+xrix -t -c nginx.conf                    # 只校验配置
+xrix -t --check-files -c nginx.conf      # 校验并检查证书/私钥/密码文件
+xrix -s reload|reopen|quit|stop -c ...   # 向运行中的实例发信号
+xrix --build-info                        # 打印目标平台/构建信息
 ```
 
 | 参数 | 含义 |
@@ -224,7 +224,7 @@ main
 | `add_header NAME VALUE [always]` | http/server/location | `always` 表示错误响应也添加；值支持变量 |
 | `client_max_body_size SIZE` | http/server/location | 超过返回 413 |
 | `default_type TYPE` | http/server/location | 无扩展名/未知类型的响应类型 |
-| `server_tokens on\|off` | http/server/location | `off` 时 `Server: rix`，`on` 时 `rix/版本` |
+| `server_tokens on\|off` | http/server/location | `off` 时 `Server: xrix`，`on` 时 `xrix/版本` |
 | `send_timeout TIME` | http/server/location | 解析保存（当前未用于超时控制） |
 | `keepalive_timeout TIME` | http/server/location | 解析保存（当前未用于空闲回收） |
 | `keepalive_requests N` | http/server/location | 单连接最大请求数，达到后 `Connection: close` |
@@ -502,7 +502,7 @@ stream {
 
 ## 6. 校验、告警与兼容忽略
 
-- `rix -t` 会解析全部配置并校验：TLS 证书/私钥是否可读、`auth_basic_user_file`
+- `xrix -t` 会解析全部配置并校验：TLS 证书/私钥是否可读、`auth_basic_user_file`
   是否可读、SSL 监听是否有证书、插件 `on_config` 结果。
 - 未知指令默认**只告警不致命**，格式为 `文件名:行号: unknown directive ...`；
   但未知 `listen` 参数、非法 `proxy_pass` scheme、`unix:` 上游、语法错误等会直接报错。

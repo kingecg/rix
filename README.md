@@ -12,32 +12,41 @@ HTTP/1.1 · h2 · h2c · HTTP/3 同端口 ｜ 内置 ACME 自动证书 ｜ 插�
 
 ## 30 秒试一下
 
-三种方式任选：预编译二进制、容器镜像、源码编译。
+四种方式任选：crates.io、预编译二进制、容器镜像、源码编译。
+
+**crates.io**（包名 `xrix`，安装后命令也是 `xrix`）：
+
+```bash
+cargo install xrix
+```
 
 **预编译二进制**（Linux x86_64 / aarch64，Windows x86_64 / aarch64）：
 [Releases](https://github.com/kingecg/rix/releases/latest) · **容器镜像** `ghcr.io/kingecg/rix:latest`
 
 ```bash
 # 拿你现有的 nginx.conf 校验一遍（不会启动服务）
-rix -c /etc/nginx/nginx.conf -t
+xrix -c /etc/nginx/nginx.conf -t
 
 # 校验通过就跑起来
-rix -c /etc/nginx/nginx.conf
+xrix -c /etc/nginx/nginx.conf
 ```
+
+> 项目名是 RIX，可执行文件与 crates.io 包名是 `xrix`（`rix` 在 crates.io 上已被一个
+> 2018 年的 Matrix 客户端占用）。
 
 Docker：
 
 ```bash
 docker run --rm -p 8080:8080 \
-  -v "$PWD/nginx.conf:/etc/rix/nginx.conf:ro" \
-  ghcr.io/kingecg/rix:latest -c /etc/rix/nginx.conf
+  -v "$PWD/nginx.conf:/etc/xrix/nginx.conf:ro" \
+  ghcr.io/kingecg/rix:latest -c /etc/xrix/nginx.conf
 ```
 
 从源码（macOS 目前未提供预编译产物，需自行编译）：
 
 ```bash
 cargo build --workspace --release
-./target/release/rix -c examples/nginx.conf
+./target/release/xrix -c examples/nginx.conf
 ```
 
 ## 为什么是它
@@ -45,7 +54,7 @@ cargo build --workspace --release
 - **零迁移**：`main/http/server/location/upstream/stream/map` 上下文、`include` 通配、变量展开、`rewrite`、`return`、`try_files`、`error_page` 全按 nginx 语义实现。不需要把配置翻译成 TOML 或 YAML。
 - **协议不缺课**：`h2c` 走 prior-knowledge 与 HTTP/1.1 同端口共存；HTTP/3 不需要单独构建或打补丁。TLS 1.2/1.3 + SNI + ALPN。
 - **HTTPS 不用 certbot**：`autossl 30;` 一行指令完成 ACME（HTTP-01）签发与续期。首次签发前用自签占位证书保证监听可用，签发成功后热替换证书槽，**不重启**。
-- **模块不用写 C**：版本化 C ABI + Rust SDK。插件不仅能挂 `on_request`/`on_response` 钩子，还能**声明并处理自己的配置指令**（`myswitch on;` 这类），在启动、`SIGHUP` 重载和 `rix -t` 时被调用。
+- **模块不用写 C**：版本化 C ABI + Rust SDK。插件不仅能挂 `on_request`/`on_response` 钩子，还能**声明并处理自己的配置指令**（`myswitch on;` 这类），在启动、`SIGHUP` 重载和 `xrix -t` 时被调用。
 
 ## 现在能用吗
 
@@ -98,7 +107,7 @@ rix/
 │   ├── rix-log/           # 非阻塞日志与轮转
 │   ├── rix-plugin-api/    # 插件 C ABI 与 Rust SDK
 │   ├── rix-server/        # HTTP/1.1、HTTP/2、HTTP/3、代理、stream
-│   └── rix/               # 二进制入口与端到端测试
+│   └── xrix/              # 二进制入口与端到端测试
 ├── plugins/
 │   ├── rix-mod-hello/     # 示例动态库插件
 │   └── rix-mod-autossl/   # `autossl` 指令：ACME 自动证书
@@ -111,11 +120,11 @@ rix/
 
 ```bash
 cargo build --workspace --release
-./target/release/rix --version        # rix 0.1.0 (x86_64-unknown-linux-gnu, release)
-./target/release/rix --build-info     # 目标三元组、OS/架构、profile、插件后缀
+./target/release/xrix --version       # xrix 0.1.0 (x86_64-unknown-linux-gnu, release)
+./target/release/xrix --build-info    # 目标三元组、OS/架构、profile、插件后缀
 ```
 
-`crates/rix/build.rs` 在编译期记录目标平台，并输出插件动态库后缀
+`crates/xrix/build.rs` 在编译期记录目标平台，并输出插件动态库后缀
 （Linux `.so`、macOS `.dylib`、Windows `.dll`）、Windows 的 `ws2_32`
 链接参数以及交叉编译提示。
 
@@ -139,7 +148,7 @@ cargo build --workspace --release
 
 ```
 dist/<target>/
-├── rix                 # Windows 为 rix.exe
+├── xrix                # Windows 为 xrix.exe
 ├── modules/            # librix_mod_hello.so|dylib（Windows: rix_mod_hello.dll）
 │                       # librix_mod_autossl.so|dylib
 └── examples/           # 可直接运行的示例配置
@@ -149,7 +158,7 @@ dist/<target>/
 
 ```bash
 cd dist/x86_64-unknown-linux-gnu
-./rix -c examples/nginx.conf
+./xrix -c examples/nginx.conf
 ```
 
 交叉编译需要对应平台的链接器：musl 用 `musl-gcc`，macOS 用 osxcross 或 macOS
@@ -261,7 +270,7 @@ openssl s_client -connect 127.0.0.1:9443 -servername example.com </dev/null
 ## 命令行
 
 ```text
-rix [OPTIONS]
+xrix [OPTIONS]
 
 Options:
   -c, --config <FILE>       配置文件路径，默认 conf/nginx.conf
@@ -436,12 +445,12 @@ http {
 - `rix_module <name>` 中的 `name` 必须等于 `.so` 内 `rix_plugin_entry()` 返回的 `name`，否则只会打印 `has no matching load_module` 告警且插件不生效。
 - 一个 `.so` 只初始化一个实例（同名 `rix_module` 仅取第一条）。
 - 启动和 `SIGHUP` 热重载都会 `dlopen`；文件缺失、ABI 版本不符、`init` 返回非 0 都会导致**启动失败**，不会静默跳过。
-- `rix -t` 也会加载插件并执行 `init`，可在上线前发现路径或 ABI 问题：`rix: [emerg] plugin: cannot load module ...: No such file or directory`。
-- 升级插件：替换 `.so` 后执行 `rix -s reload`；旧实例在最后一个在途请求结束后释放。
+- `xrix -t` 也会加载插件并执行 `init`，可在上线前发现路径或 ABI 问题：`xrix: [emerg] plugin: cannot load module ...: No such file or directory`。
+- 升级插件：替换 `.so` 后执行 `xrix -s reload`；旧实例在最后一个在途请求结束后释放。
 
 ### 插件自定义配置指令
 
-插件可以声明并处理 nginx 配置中的新指令，宿主会在启动、`SIGHUP` 重载和 `rix -t` 时调用它们。扩展通过两个**可选导出符号**实现（`rix_plugin_directives` / `rix_plugin_config`），现有的 v1 插件无需任何修改。
+插件可以声明并处理 nginx 配置中的新指令，宿主会在启动、`SIGHUP` 重载和 `xrix -t` 时调用它们。扩展通过两个**可选导出符号**实现（`rix_plugin_directives` / `rix_plugin_config`），现有的 v1 插件无需任何修改。
 
 ```rust
 use rix_plugin_api::{ConfigAction, ConfigCtx, RixModule};
@@ -486,7 +495,7 @@ server {
 }
 ```
 
-`ConfigCtx` 提供 `server_name()`、`server_has_ssl()`、`acme_enable(days)` 与日志；指令参数在 `rix -t` 时同样会被校验，配置错误会阻止启动。
+`ConfigCtx` 提供 `server_name()`、`server_has_ssl()`、`acme_enable(days)` 与日志；指令参数在 `xrix -t` 时同样会被校验，配置错误会阻止启动。
 
 ## 自动证书（autossl）
 
@@ -513,7 +522,7 @@ server {
 - 启动时若已存在证书且未超过续期周期则直接复用；否则异步签发，失败每 5 分钟重试。
 - 域名取自 `server_name`，必须是精确域名（不支持通配）。
 - 可选环境变量：`RIX_ACME_EMAIL`（账户联系邮箱）、`RIX_ACME_DIRECTORY`（默认 Let's Encrypt 生产目录，测试可用 Pebble/staging）。
-- `rix -t` 只校验指令参数，不发起网络请求；修改 `autossl` 周期后需要重启（reload 不重建监听）。
+- `xrix -t` 只校验指令参数，不发起网络请求；修改 `autossl` 周期后需要重启（reload 不重建监听）。
 
 ### 挑战端口（重要）
 
@@ -531,7 +540,7 @@ server {
 ```
 
 - 端口 80 需要 root 或 `CAP_NET_BIND_SERVICE`；绑定失败只告警并跳过该监听，不会中断启动。
-- 80 被其他服务占用时，可用防火墙/前置代理把外部 80 转发到 rix 的明文端口。
+- 80 被其他服务占用时，可用防火墙/前置代理把外部 80 转发到 xrix 的明文端口。
 - 没有可达的 80 端口时，签发会失败并每 5 分钟重试，期间一直使用自签占位证书；启动日志会给出告警。
 
 示例见 [examples/autossl.conf](examples/autossl.conf)。
@@ -576,10 +585,10 @@ cargo test --workspace
 
 # 构建并测试动态插件
 cargo build -p rix-mod-hello
-cargo test -p rix --test e2e_stream dynamic_module_hooks
+cargo test -p xrix --test e2e_stream dynamic_module_hooks
 
 # 仅运行协议相关端到端测试
-cargo test -p rix --test e2e_tls
+cargo test -p xrix --test e2e_tls
 ```
 
 测试覆盖：静态文件、gzip、Range、条件请求、自定义错误页、认证、限流、413、负载均衡、sticky、WebSocket、TCP/UDP 代理、插件、HTTP/2、HTTP/3、热重载、日志轮转与 reopen。

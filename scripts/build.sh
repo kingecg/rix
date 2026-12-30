@@ -8,7 +8,7 @@
 #   ./scripts/build.sh --targets x86_64-unknown-linux-musl --no-install
 #
 # Every target is built into dist/<target>/:
-#   rix[.exe]
+#   xrix[.exe]
 #   modules/librix_mod_hello.so|dylib  (rix_mod_hello.dll on Windows)
 #   modules/librix_mod_autossl.so|dylib (rix_mod_autossl.dll on Windows)
 #   examples/
@@ -66,7 +66,7 @@ os_of() {
 }
 
 bin_name() {
-    if [ "$(os_of "$1")" = windows ]; then echo "rix.exe"; else echo "rix"; fi
+    if [ "$(os_of "$1")" = windows ]; then echo "xrix.exe"; else echo "xrix"; fi
 }
 
 plugin_name() {
@@ -95,7 +95,7 @@ for target in $TARGETS; do
     fi
 
     if ! cargo build $CARGO_FLAGS --target "$target" \
-        -p rix -p rix-mod-hello -p rix-mod-autossl; then
+        -p xrix -p rix-mod-hello -p rix-mod-autossl; then
         echo "!! build failed for $target (missing cross linker?)" >&2
         failed="$failed $target"
         continue

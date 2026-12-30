@@ -8,7 +8,7 @@ use rix_core::config::Config;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "rix",
+    name = "xrix",
     version = concat!(
         env!("CARGO_PKG_VERSION"),
         " (",
@@ -81,7 +81,7 @@ fn main() -> ExitCode {
     let mut config = match rix_server::load_config_for_run(&cli.config, &prefix, &cli.global) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("rix: [emerg] {e}");
+            eprintln!("xrix: [emerg] {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -102,7 +102,7 @@ fn main() -> ExitCode {
 
 fn print_warnings(config: &Config) {
     for w in &config.warnings {
-        eprintln!("rix: [warn] {w}");
+        eprintln!("xrix: [warn] {w}");
     }
 }
 
@@ -113,13 +113,13 @@ fn run_test(config: &Config, check_files: bool) -> ExitCode {
     let errors = rix_server::check(config);
     if errors.is_empty() {
         println!(
-            "rix: configuration file {} test is successful",
+            "xrix: configuration file {} test is successful",
             config.source.display()
         );
         ExitCode::SUCCESS
     } else {
         for e in errors {
-            eprintln!("rix: [emerg] {e}");
+            eprintln!("xrix: [emerg] {e}");
         }
         ExitCode::FAILURE
     }
@@ -134,7 +134,7 @@ fn send_signal(config: &Config, sig: &str) -> ExitCode {
     let pid = match std::fs::read_to_string(&pid_path) {
         Ok(s) => s.trim().to_string(),
         Err(e) => {
-            eprintln!("rix: cannot read pid file {}: {e}", pid_path.display());
+            eprintln!("xrix: cannot read pid file {}: {e}", pid_path.display());
             return ExitCode::FAILURE;
         }
     };
@@ -144,7 +144,7 @@ fn send_signal(config: &Config, sig: &str) -> ExitCode {
         "quit" => "-QUIT",
         "stop" => "-TERM",
         other => {
-            eprintln!("rix: unknown signal `{other}` (reload|reopen|quit|stop)");
+            eprintln!("xrix: unknown signal `{other}` (reload|reopen|quit|stop)");
             return ExitCode::FAILURE;
         }
     };
@@ -155,7 +155,7 @@ fn send_signal(config: &Config, sig: &str) -> ExitCode {
     {
         Ok(s) if s.success() => ExitCode::SUCCESS,
         _ => {
-            eprintln!("rix: failed to signal process {pid}");
+            eprintln!("xrix: failed to signal process {pid}");
             ExitCode::FAILURE
         }
     }
@@ -172,14 +172,14 @@ fn run(config: Config, extra: Vec<String>) -> ExitCode {
     {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("rix: cannot create runtime: {e}");
+            eprintln!("xrix: cannot create runtime: {e}");
             return ExitCode::FAILURE;
         }
     };
     match runtime.block_on(rix_server::run(config, extra)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rix: [emerg] {e}");
+            eprintln!("xrix: [emerg] {e}");
             ExitCode::FAILURE
         }
     }

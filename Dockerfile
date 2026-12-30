@@ -7,7 +7,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY plugins ./plugins
 
-RUN cargo build --release --locked -p rix \
+RUN cargo build --release --locked -p xrix \
  && cargo build --release --locked -p rix-mod-hello -p rix-mod-autossl
 
 FROM debian:bookworm-slim
@@ -16,15 +16,15 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /src/target/release/rix /usr/local/bin/rix
-COPY --from=builder /src/target/release/librix_mod_*.so /usr/local/lib/rix/modules/
+COPY --from=builder /src/target/release/xrix /usr/local/bin/xrix
+COPY --from=builder /src/target/release/librix_mod_*.so /usr/local/lib/xrix/modules/
 
-RUN mkdir -p /etc/rix/conf /var/log/rix /var/www/html
+RUN mkdir -p /etc/xrix/conf /var/log/xrix /var/www/html
 
-WORKDIR /etc/rix
+WORKDIR /etc/xrix
 
 # HTTP / HTTPS / HTTP3(QUIC)
 EXPOSE 80 443 443/udp
 
-ENTRYPOINT ["/usr/local/bin/rix"]
-CMD ["-c", "/etc/rix/nginx.conf"]
+ENTRYPOINT ["/usr/local/bin/xrix"]
+CMD ["-c", "/etc/xrix/nginx.conf"]

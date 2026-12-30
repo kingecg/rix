@@ -121,7 +121,7 @@ pub async fn start(
             let shared = Arc::clone(&shared);
             handles.push(tokio::spawn(async move {
                 if let Err(e) = crate::http3::serve(endpoint, shared).await {
-                    eprintln!("rix: http3 listener {} failed: {e}", p.addr);
+                    eprintln!("xrix: http3 listener {} failed: {e}", p.addr);
                 }
             }));
             continue;

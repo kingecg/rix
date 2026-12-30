@@ -44,7 +44,7 @@
 | 内核 / 系统 | Linux 5.15.120 x86_64 / Ubuntu 24.04 LTS |
 | 文件系统 | overlay（容器内 `/tmp`） |
 | 编译器 | rustc 1.92.0 |
-| RIX 构建 | `cargo build --release -p rix`；`opt-level = 3`、`lto = "thin"`、`codegen-units = 1` |
+| RIX 构建 | `cargo build --release -p xrix`；`opt-level = 3`、`lto = "thin"`、`codegen-units = 1` |
 | nginx | 1.24.0；`sendfile on`、`tcp_nopush on`、`tcp_nodelay on` |
 | 压测端 | wrk 4.1.0，与被测服务同机（127.0.0.1） |
 
@@ -70,7 +70,7 @@
 
 ### 3.2 服务端配置
 
-RIX 基线配置（`/tmp/rixperf/rix-plain.conf`）：
+RIX 基线配置（`/tmp/xrixperf/xrix-plain.conf`）：
 
 ```nginx
 worker_processes 2;
@@ -81,7 +81,7 @@ http {
     gzip off;
     server {
         listen 8080;
-        root /tmp/rixperf/www;
+        root /tmp/xrixperf/www;
         location / { try_files $uri $uri/ =404; }
         location = /health { return 200 "ok\n"; }
     }
@@ -285,11 +285,11 @@ RIX 在 4.6 万 req/s 附近饱和，并发升高只增加排队延迟；nginx �
 
 ```bash
 # 1. 构建
-cargo build --release -p rix
+cargo build --release -p xrix
 
 # 2. 启动被测服务与对照组
-./target/release/rix -c /tmp/rixperf/rix-plain.conf
-nginx -c /tmp/rixperf/nginx.conf -p /tmp/rixperf
+./target/release/xrix -c /tmp/xrixperf/xrix-plain.conf
+nginx -c /tmp/xrixperf/nginx.conf -p /tmp/xrixperf
 
 # 3. 基线压测
 wrk -t2 -c64 -d15s http://127.0.0.1:8080/app.js
@@ -302,6 +302,6 @@ wrk -t2 -c64 -d15s http://127.0.0.1:8090/app.js
 
 原始 wrk 输出（临时目录，未入库）：
 
-- `/tmp/rixperf/results.txt`：基线主场景与并发扫描
-- `/tmp/rixperf/proxy-results.txt`：反向代理对比
-- `/tmp/rixperf/results-after.txt`：优化后复测
+- `/tmp/xrixperf/results.txt`：基线主场景与并发扫描
+- `/tmp/xrixperf/proxy-results.txt`：反向代理对比
+- `/tmp/xrixperf/results-after.txt`：优化后复测

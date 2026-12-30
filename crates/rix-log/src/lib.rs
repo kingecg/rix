@@ -120,7 +120,7 @@ impl Writer {
             if !buf.is_empty() {
                 if let Err(e) = self.file.write_all(&buf) {
                     eprintln!(
-                        "rix: access log write failed for {}: {e}",
+                        "xrix: access log write failed for {}: {e}",
                         self.path.display()
                     );
                 }

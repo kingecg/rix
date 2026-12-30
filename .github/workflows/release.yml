@@ -77,11 +77,11 @@ jobs:
               *linux*) ZT="${{ matrix.target }}.2.17" ;;
               *)       ZT="${{ matrix.target }}" ;;
             esac
-            cargo zigbuild --release --locked --target "$ZT" -p rix
+            cargo zigbuild --release --locked --target "$ZT" -p xrix
             cargo zigbuild --release --locked --target "$ZT" -p rix-mod-hello -p rix-mod-autossl \
               || echo "::warning::dynamic modules failed for ${{ matrix.target }}"
           else
-            cargo build --release --locked --target "${{ matrix.target }}" -p rix
+            cargo build --release --locked --target "${{ matrix.target }}" -p xrix
             cargo build --release --locked --target "${{ matrix.target }}" -p rix-mod-hello -p rix-mod-autossl \
               || echo "::warning::dynamic modules failed for ${{ matrix.target }}"
           fi
@@ -92,12 +92,12 @@ jobs:
           set -eu
           T="${{ matrix.target }}"
           OUT="target/$T/release"
-          STAGE="rix-$T"
+          STAGE="xrix-$T"
           mkdir -p "$STAGE/modules"
           case "$T" in
-            *windows*) cp "$OUT/rix.exe" "$STAGE/"; P=""; E="dll" ;;
-            *apple*)   cp "$OUT/rix" "$STAGE/";     P="lib"; E="dylib" ;;
-            *)         cp "$OUT/rix" "$STAGE/";     P="lib"; E="so" ;;
+            *windows*) cp "$OUT/xrix.exe" "$STAGE/"; P=""; E="dll" ;;
+            *apple*)   cp "$OUT/xrix" "$STAGE/";     P="lib"; E="dylib" ;;
+            *)         cp "$OUT/xrix" "$STAGE/";     P="lib"; E="so" ;;
           esac
           for m in hello autossl; do
             f="$OUT/${P}rix_mod_$m.$E"
@@ -105,17 +105,17 @@ jobs:
           done
           cp LICENSE README.md "$STAGE/"
           case "${{ matrix.archive }}" in
-            zip)    zip -qr "rix-$T.zip" "$STAGE" ;;
-            tar.gz) tar -czf "rix-$T.tar.gz" "$STAGE" ;;
+            zip)    zip -qr "xrix-$T.zip" "$STAGE" ;;
+            tar.gz) tar -czf "xrix-$T.tar.gz" "$STAGE" ;;
           esac
-          ls -lh rix-$T.*
+          ls -lh xrix-$T.*
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rix-${{ matrix.target }}
+          name: xrix-${{ matrix.target }}
           path: |
-            rix-${{ matrix.target }}.tar.gz
-            rix-${{ matrix.target }}.zip
+            xrix-${{ matrix.target }}.tar.gz
+            xrix-${{ matrix.target }}.zip
           if-no-files-found: ignore
           retention-days: 7
 

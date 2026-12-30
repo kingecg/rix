@@ -39,7 +39,7 @@
 - [x] 工具：`rewrite` 正则替换（`$1..$9`）、cookie 解析与改写、路径规范化与越权防护、ETag/Range/HTTP 日期
 - [x] 单元测试：词法/语法/继承/变量/替换/路径（32 个）
 
-**验收**：`cargo test -p rix-core` 全绿；`rix -t -c examples/nginx.conf` 输出 `configuration file ... test is successful`。
+**验收**：`cargo test -p rix-core` 全绿；`xrix -t -c examples/nginx.conf` 输出 `configuration file ... test is successful`。
 
 ## M2 日志子系统（rix-log）
 
@@ -49,7 +49,7 @@
 - [x] 错误日志分级与目标
 - [x] 测试：并发写入不丢行、轮转后写入新文件（4 个单测 + `e2e_ops` 端到端验证）
 
-**验收**：`cargo test -p rix-log` 全绿；`crates/rix/tests/e2e_ops.rs` 覆盖 reload、reopen 与按大小轮转。
+**验收**：`cargo test -p rix-log` 全绿；`crates/xrix/tests/e2e_ops.rs` 覆盖 reload、reopen 与按大小轮转。
 
 ## M3 HTTP 运行时与静态站点
 
@@ -144,8 +144,8 @@
 - `try_files` 命中目录且无 index 时返回目录语义（301 / autoindex / 403），与 nginx 一致。
 - 插件 `rix_module` 参数按空白切分，含空格的参数值需由模块自行约定（示例使用单值）。
 - 插件无默认目录，必须用 `load_module` 显式声明（相对路径基于 prefix）；一个 `.so` 只支持一个实例。
-- `rix -t` 会加载插件并执行 `init`，`init` 不应依赖监听端口等运行期资源。
-- 插件自定义指令目前只在 `server` 上下文生效；`rix -t` 会调用 `on_config` 校验参数。
+- `xrix -t` 会加载插件并执行 `init`，`init` 不应依赖监听端口等运行期资源。
+- 插件自定义指令目前只在 `server` 上下文生效；`xrix -t` 会调用 `on_config` 校验参数。
 - `autossl` 仅支持 HTTP-01 与精确 `server_name`；挑战由任意明文 HTTP 监听应答，但 CA 固定验证 80 端口，需配置 `listen 80` 或转发 80；签发失败期间使用自签占位证书。
 - `autossl` 续期周期按证书文件 mtime 计算，不解析证书 `notAfter`；修改周期需重启（reload 不重建监听）。
 - 配置文件中的未知指令按 nginx 习惯告警并忽略，出现在 `-t` 输出中。

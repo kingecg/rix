@@ -91,7 +91,7 @@ pub async fn run(rt: Arc<StreamRuntime>) -> anyhow::Result<Vec<tokio::task::Join
             let srv = Arc::clone(srv);
             handles.push(tokio::spawn(async move {
                 if let Err(e) = serve_udp(rt, srv, sock).await {
-                    eprintln!("rix: stream udp {addr} failed: {e}");
+                    eprintln!("xrix: stream udp {addr} failed: {e}");
                 }
             }));
         } else {
@@ -100,7 +100,7 @@ pub async fn run(rt: Arc<StreamRuntime>) -> anyhow::Result<Vec<tokio::task::Join
             let srv = Arc::clone(srv);
             handles.push(tokio::spawn(async move {
                 if let Err(e) = serve_tcp(rt, srv, listener).await {
-                    eprintln!("rix: stream tcp {addr} failed: {e}");
+                    eprintln!("xrix: stream tcp {addr} failed: {e}");
                 }
             }));
         }

@@ -5,7 +5,7 @@ members = [
     "crates/rix-log",
     "crates/rix-plugin-api",
     "crates/rix-server",
-    "crates/rix",
+    "crates/xrix",
     "plugins/rix-mod-hello",
     "plugins/rix-mod-autossl",
 ]
@@ -81,10 +81,10 @@ instant-acme = { version = "0.8", default-features = false, features = [
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 serde_json = "1"
 
-rix-core = { path = "crates/rix-core" }
-rix-log = { path = "crates/rix-log" }
-rix-plugin-api = { path = "crates/rix-plugin-api" }
-rix-server = { path = "crates/rix-server" }
+rix-core = { path = "crates/rix-core", version = "0.1.0" }
+rix-log = { path = "crates/rix-log", version = "0.1.0" }
+rix-plugin-api = { path = "crates/rix-plugin-api", version = "0.1.0" }
+rix-server = { path = "crates/rix-server", version = "0.1.0" }
 
 [profile.release]
 lto = "thin"

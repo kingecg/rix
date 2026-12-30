@@ -154,7 +154,7 @@ fn autossl_validates_its_argument() {
         .arg("-p")
         .arg(&dir)
         .output()
-        .expect("run rix -t");
+        .expect("run xrix -t");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!out.status.success(), "invalid period must fail -t");
     let text = format!(

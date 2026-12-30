@@ -1,6 +1,6 @@
-//! Build script for the `rix` binary.
+//! Build script for the `xrix` binary.
 //!
-//! It records the target platform in the binary (`rix --version` shows the
+//! It records the target platform in the binary (`xrix --version` shows the
 //! triple) and emits the platform-specific plugin library suffix used when
 //! packaging builds. Cross-compilation hints are printed as cargo warnings.
 
@@ -39,12 +39,12 @@ fn main() {
         "x86_64" | "aarch64" | "riscv64" | "loongarch64"
     ) {
         println!(
-            "cargo:warning=untested architecture `{arch}`: rix targets 64-bit Linux, macOS and Windows"
+            "cargo:warning=untested architecture `{arch}`: xrix targets 64-bit Linux, macOS and Windows"
         );
     }
     if target.contains("wasm") || os == "none" || os == "unknown" {
         println!(
-            "cargo:warning=target `{target}` is not officially supported: rix requires a hosted OS with sockets"
+            "cargo:warning=target `{target}` is not officially supported: xrix requires a hosted OS with sockets"
         );
     }
     if !host.is_empty() && host != target {

@@ -14,14 +14,14 @@
 | 操作系统 | Linux 5.15.120 x86_64 |
 | 工具链 | rustc 1.92.0 / cargo 1.92.0 |
 | 构建参数 | `profile.release`：`opt-level=3`、`lto=thin`、`codegen-units=1` |
-| 可执行文件 | `target/release/rix`，12 MiB |
+| 可执行文件 | `target/release/xrix`，12 MiB |
 | 服务端配置 | `worker_processes auto`（2 进程/线程）、`keepalive_timeout 65s`、`gzip on`（`gzip_min_length 256`、`comp_level 5`） |
 | 压测客户端 | Python 3.14.11，asyncio，每请求新建 TCP 连接（`Connection: close`） |
 
 ## 2. 测试方法
 
-1. `cargo build --release -p rix` 构建，`./target/release/rix -t -c examples/nginx.conf` 校验配置通过。
-2. `./target/release/rix -c examples/nginx.conf` 启动，`curl` 确认 `/health`、`/index.html`、`/assets/app.js` 均返回 200。
+1. `cargo build --release -p xrix` 构建，`./target/release/xrix -t -c examples/nginx.conf` 校验配置通过。
+2. `./target/release/xrix -c examples/nginx.conf` 启动，`curl` 确认 `/health`、`/index.html`、`/assets/app.js` 均返回 200。
 3. 每个场景先以 8 并发预热 2 s，再按目标并发连续压测 5 s，记录总请求数、成功率与 RPS。
 4. 并发梯度取 32 / 64 / 128，另测 `/index.html`（309 B）与 `/health`（`return 200 "ok\n"`，3 B）作为对照。
 
@@ -72,8 +72,8 @@
 ## 7. 复现步骤
 
 ```bash
-cargo build --release -p rix
-./target/release/rix -c examples/nginx.conf
+cargo build --release -p xrix
+./target/release/xrix -c examples/nginx.conf
 
 # 另开终端
 ./scripts/bench.sh http://127.0.0.1:8080/assets/app.js 5 32

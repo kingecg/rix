@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 pub fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_rix"))
+    PathBuf::from(env!("CARGO_BIN_EXE_xrix"))
 }
 
 /// Reserve a port for a test server.
@@ -48,7 +48,7 @@ pub struct Server {
 
 impl Server {
     /// Write `files` (relative path -> content) into a fresh temporary
-    /// directory, launch `rix -c <dir>/nginx.conf -p <dir>` and wait until the
+    /// directory, launch `xrix -c <dir>/nginx.conf -p <dir>` and wait until the
     /// listen port accepts connections.
     pub fn start(files: &[(&str, &str)], conf: &str, port: u16) -> Server {
         Self::start_with_env(files, conf, port, &[])
@@ -61,7 +61,7 @@ impl Server {
         env: &[(&str, &str)],
     ) -> Server {
         let dir = std::env::temp_dir().join(format!(
-            "rix-e2e-{}-{}",
+            "xrix-e2e-{}-{}",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -75,7 +75,7 @@ impl Server {
             std::fs::write(&path, content).expect("write test file");
         }
         std::fs::write(dir.join("nginx.conf"), conf).expect("write config");
-        let stderr = std::fs::File::create(dir.join("rix.stderr")).expect("create stderr log");
+        let stderr = std::fs::File::create(dir.join("xrix.stderr")).expect("create stderr log");
         let mut command = Command::new(bin());
         command
             .arg("-c")
@@ -87,7 +87,7 @@ impl Server {
         for (key, value) in env {
             command.env(key, value);
         }
-        let child = command.spawn().expect("spawn rix");
+        let child = command.spawn().expect("spawn xrix");
         let server = Server { dir, port, child };
         server.wait_ready();
         server
@@ -101,8 +101,8 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let log = std::fs::read_to_string(self.dir.join("rix.stderr")).unwrap_or_default();
-        panic!("rix did not start on port {}: {log}", self.port);
+        let log = std::fs::read_to_string(self.dir.join("xrix.stderr")).unwrap_or_default();
+        panic!("xrix did not start on port {}: {log}", self.port);
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {
@@ -156,7 +156,7 @@ impl Resp {
 pub fn request(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect to rix");
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect to xrix");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();

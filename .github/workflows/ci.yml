@@ -38,6 +38,6 @@ jobs:
 
       - name: Smoke test - config check
         run: |
-          ./target/release/rix --version
-          ./target/release/rix --build-info
-          ./target/release/rix -c examples/nginx.conf -t
+          ./target/release/xrix --version
+          ./target/release/xrix --build-info
+          ./target/release/xrix -c examples/nginx.conf -t

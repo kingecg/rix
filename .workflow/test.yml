@@ -3,7 +3,7 @@
 # 触发：向 master 分支 push、以及向 master 发起的 Pull Request。
 # Gitee Go 的云端编译镜像里没有 Rust 工具链，所以在任务内先用 rustup 安装 stable。
 version: '1.0'
-name: rix-test
+name: xrix-test
 displayName: RIX 单元测试
 
 triggers:

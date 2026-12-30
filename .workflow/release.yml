@@ -12,7 +12,7 @@
 # 暂不产出 macOS 产物：darwin 目标链接时需要 macOS SDK 里的系统框架
 # （Security / CoreFoundation），纯 zig 交叉链接无法提供，需另备 SDK 或 macOS 构建机。
 version: '1.0'
-name: rix-release
+name: xrix-release
 displayName: RIX 发行版
 
 triggers:
@@ -85,7 +85,7 @@ stages:
           fi
 
           # ---- 4. 版本号与 Tag ----
-          VERSION=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "rix") | .version')
+          VERSION=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "xrix") | .version')
           TAG=$(git describe --tags --exact-match 2>/dev/null || true)
           [ -n "$TAG" ] || TAG="v$VERSION"
           echo "version=$VERSION tag=$TAG"
@@ -105,7 +105,7 @@ stages:
           # 归档直接放在仓库根目录：产物暂存与 release 插件都按相对路径查找文件，
           # 放根目录可避免暂存/还原时对 ./dist/release 这类目录的路径歧义
           STAGE_ROOT=dist/stage
-          rm -rf "$STAGE_ROOT" rix-*.tar.gz rix-*.zip rix-release-note.md
+          rm -rf "$STAGE_ROOT" xrix-*.tar.gz xrix-*.zip xrix-release-note.md
           mkdir -p "$STAGE_ROOT"
 
           for t in $TARGETS; do
@@ -114,9 +114,9 @@ stages:
             echo "==> $base"
 
             if [ "$base" = "$HOST" ]; then
-              cargo build --release --locked --target "$base" -p rix
+              cargo build --release --locked --target "$base" -p xrix
             else
-              cargo zigbuild --release --locked --target "$t" -p rix
+              cargo zigbuild --release --locked --target "$t" -p xrix
             fi
 
             # 动态模块（cdylib）尽力而为：某个目标链接失败不影响主程序发布
@@ -131,8 +131,8 @@ stages:
             stage="$STAGE_ROOT/$base"
             mkdir -p "$stage/modules"
             case "$base" in
-              *windows*) cp "$out/rix.exe" "$stage/"; lib_prefix=""; lib_ext=dll ;;
-              *)         cp "$out/rix" "$stage/"; lib_prefix=lib; lib_ext=so ;;
+              *windows*) cp "$out/xrix.exe" "$stage/"; lib_prefix=""; lib_ext=dll ;;
+              *)         cp "$out/xrix" "$stage/"; lib_prefix=lib; lib_ext=so ;;
             esac
             for m in hello autossl; do
               lib="$out/${lib_prefix}rix_mod_$m.$lib_ext"
@@ -143,13 +143,13 @@ stages:
             cp LICENSE README.md "$stage/"
 
             case "$base" in
-              *windows*) (cd "$STAGE_ROOT" && zip -qr "../../rix-$base.zip" "$base") ;;
-              *)         (cd "$STAGE_ROOT" && tar -czf "../../rix-$base.tar.gz" "$base") ;;
+              *windows*) (cd "$STAGE_ROOT" && zip -qr "../../xrix-$base.zip" "$base") ;;
+              *)         (cd "$STAGE_ROOT" && tar -czf "../../xrix-$base.tar.gz" "$base") ;;
             esac
           done
 
           # ---- 7. 发行说明（release@gitee 的 description 读取该文件）----
-          cat > rix-release-note.md <<NOTE_EOF
+          cat > xrix-release-note.md <<NOTE_EOF
           # RIX $TAG
 
           - 版本：$VERSION
@@ -161,26 +161,26 @@ stages:
 
           | 文件 | 目标平台 |
           | --- | --- |
-          | rix-x86_64-unknown-linux-gnu.tar.gz | Linux amd64（glibc >= 2.17） |
-          | rix-aarch64-unknown-linux-gnu.tar.gz | Linux arm64（glibc >= 2.17） |
-          | rix-x86_64-pc-windows-gnullvm.zip | Windows amd64 |
-          | rix-aarch64-pc-windows-gnullvm.zip | Windows arm64 |
+          | xrix-x86_64-unknown-linux-gnu.tar.gz | Linux amd64（glibc >= 2.17） |
+          | xrix-aarch64-unknown-linux-gnu.tar.gz | Linux arm64（glibc >= 2.17） |
+          | xrix-x86_64-pc-windows-gnullvm.zip | Windows amd64 |
+          | xrix-aarch64-pc-windows-gnullvm.zip | Windows arm64 |
 
-          压缩包内包含 rix 可执行文件、modules/ 动态模块、LICENSE 与 README。
+          压缩包内包含 xrix 可执行文件、modules/ 动态模块、LICENSE 与 README。
           当前暂不提供 macOS 产物。
           NOTE_EOF
 
           echo "---- 构建产物（仓库根目录）----"
           pwd
-          ls -lh rix-*.tar.gz rix-*.zip rix-release-note.md
+          ls -lh xrix-*.tar.gz xrix-*.zip xrix-release-note.md
         artifacts:
           - name: RIX_ARTIFACTS
             path:
-              - rix-x86_64-unknown-linux-gnu.tar.gz
-              - rix-aarch64-unknown-linux-gnu.tar.gz
-              - rix-x86_64-pc-windows-gnullvm.zip
-              - rix-aarch64-pc-windows-gnullvm.zip
-              - rix-release-note.md
+              - xrix-x86_64-unknown-linux-gnu.tar.gz
+              - xrix-aarch64-unknown-linux-gnu.tar.gz
+              - xrix-x86_64-pc-windows-gnullvm.zip
+              - xrix-aarch64-pc-windows-gnullvm.zip
+              - xrix-release-note.md
 
   - name: release
     displayName: 创建发行版
@@ -191,14 +191,14 @@ stages:
         name: release_gitee
         displayName: Gitee Release
         releaseName: RIX ${RIX_TAG}
-        description: rix-release-note.md
+        description: xrix-release-note.md
         tagName: ${RIX_TAG}
         upstreamArtifact:
           - RIX_ARTIFACTS
         assertFiles:
-          - rix-x86_64-unknown-linux-gnu.tar.gz
-          - rix-aarch64-unknown-linux-gnu.tar.gz
-          - rix-x86_64-pc-windows-gnullvm.zip
-          - rix-aarch64-pc-windows-gnullvm.zip
+          - xrix-x86_64-unknown-linux-gnu.tar.gz
+          - xrix-aarch64-unknown-linux-gnu.tar.gz
+          - xrix-x86_64-pc-windows-gnullvm.zip
+          - xrix-aarch64-pc-windows-gnullvm.zip
         prerelease: false
         allowUpdate: true

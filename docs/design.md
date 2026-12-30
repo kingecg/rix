@@ -10,7 +10,7 @@
 
 ```
                          ┌──────────────────────────────────────────────┐
-                         │                  rix (bin)                   │
+                         │                  xrix (bin)                   │
                          │  CLI: run / check / test / version / signal   │
                          └───────────────┬──────────────────────────────┘
                                          │ 解析参数、加载配置
@@ -109,7 +109,7 @@ rix/
    - 相对路径基于 `prefix` 归一化。
 3. **运行时构建**：路由表、上游组（含 LB 状态）、限流器、日志器、插件实例 → `RuntimeConfig`。
 
-`rix -t` 只执行第 1、2 阶段（以及证书、密码文件的可读性检查），不监听端口。
+`xrix -t` 只执行第 1、2 阶段（以及证书、密码文件的可读性检查），不监听端口。
 
 ### 3.2 配置模型（核心类型）
 
@@ -347,7 +347,7 @@ rix_export_plugin!(HelloModule::new());
 - **不设默认插件目录**：与 nginx 一致，每个库必须用 `load_module <path>` 显式声明，可多条；相对路径基于 `prefix`（`-p`，默认为配置文件目录），绝对路径原样使用。推荐统一放在 `prefix/modules/`。
 - **绑定方式**：`rix_module <name> [k=v ...]` 只提供参数，按插件名与已加载库匹配；名字来自 `.so` 内 `rix_plugin_entry()` 的 `name` 字段。名字不匹配仅告警，不生效；一个库只初始化一个实例。
 - **加载时机**：启动与 `SIGHUP` 重载时 `dlopen`。文件缺失、缺少 `rix_plugin_entry`、ABI 版本不符、`init` 返回非 0 均视为致命错误，启动失败并输出具体 `dlerror` 信息。
-- **静态校验**：`rix -t` 会加载插件并执行 `init`，用于在上线前发现路径/ABI/初始化问题；因此 `init` 不应依赖监听端口等运行期资源。
+- **静态校验**：`xrix -t` 会加载插件并执行 `init`，用于在上线前发现路径/ABI/初始化问题；因此 `init` 不应依赖监听端口等运行期资源。
 - **重载语义**：新配置构建出新的 `PluginRegistry` 后由 `ArcSwap` 原子替换；旧实例在最后一个在途请求释放引用后 Drop，触发 `dlclose`，因此替换 `.so` 文件后 `reload` 即可生效。
 
 ### 7.4 插件自定义指令与 autossl
@@ -390,7 +390,7 @@ server { listen 443 ssl; server_name example.com; autossl 30; }
 
 **调度**：以 `cert.pem` 的 mtime 判断年龄，达到 `autossl` 天数后再次签发；任务按 `(server_id, domains, days)` 去重，`reload` 修改周期只告警、需重启生效。
 
-**挑战应答与端口**：`autossl` 不额外监听端口。`AcmeState` 维护进程内的 `token → key_authorization` 映射，HTTP handler 在 vhost/插件之前拦截 `/.well-known/acme-challenge/<token>`，因此**任意明文 HTTP 监听**都能应答，与 `autossl` 所在 server 的端口无关。但 CA 的 http-01 验证固定访问 80 端口，故配置中需有 `listen 80` 的明文 server（或由防火墙/代理把 80 转发到 rix 的明文端口）；`runtime::build_http_runtime` 在启用 autossl 却没有任何 80 端口明文监听时输出告警。
+**挑战应答与端口**：`autossl` 不额外监听端口。`AcmeState` 维护进程内的 `token → key_authorization` 映射，HTTP handler 在 vhost/插件之前拦截 `/.well-known/acme-challenge/<token>`，因此**任意明文 HTTP 监听**都能应答，与 `autossl` 所在 server 的端口无关。但 CA 的 http-01 验证固定访问 80 端口，故配置中需有 `listen 80` 的明文 server（或由防火墙/代理把 80 转发到 xrix 的明文端口）；`runtime::build_http_runtime` 在启用 autossl 却没有任何 80 端口明文监听时输出告警。
 
 **限制**：仅 HTTP-01、仅精确域名；HTTP-01 依赖 80 端口可达（`autossl` 自身端口不参与验证）；不解析证书 `notAfter`，周期由配置决定；ACME 失败期间浏览器会看到自签证书告警。
 
@@ -462,7 +462,7 @@ server { listen 443 ssl; server_name example.com; autossl 30; }
 7. **超时与背压**：`proxy_read_timeout` 用 `tokio::time::timeout` 包裹读取；gzip 压缩流带背压，不积压内存；
 8. **后续优化**：Linux `sendfile`/`splice`（`tokio::io::zero_copy` 或 `nix`）、`io_uring` runtime、SIMD 正则。
 
-基准测试方法见 `docs/plan.md` 的验收阶段：同机 nginx 与 rix 使用同一静态文件与同一上游，`wrk -t4 -c256 -d30s` 对比 RPS 与 P99。
+基准测试方法见 `docs/plan.md` 的验收阶段：同机 nginx 与 xrix 使用同一静态文件与同一上游，`wrk -t4 -c256 -d30s` 对比 RPS 与 P99。
 
 ## 10. 错误处理与可观测性
 
