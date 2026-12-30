@@ -40,8 +40,6 @@ const IGNORED: &[&str] = &[
     "source_charset",
     "msie_padding",
     "msie_refresh",
-    "open_file_cache",
-    "open_file_cache_valid",
     "open_file_cache_min_uses",
     "open_file_cache_errors",
     "client_body_timeout",
@@ -891,6 +889,17 @@ impl<'a> Builder<'a> {
             "server_tokens" => {
                 scope.server_tokens = Some(parse_bool(need(0, "on/off")?).map_err(|e| d.err(e))?)
             }
+            "open_file_cache" => {
+                if d.args.len() == 1 && d.args[0] == "off" {
+                    scope.open_file_cache = None;
+                } else {
+                    scope.open_file_cache = Some(parse_open_file_cache(d)?);
+                }
+            }
+            "open_file_cache_valid" => {
+                scope.open_file_cache_valid =
+                    Some(parse_duration(need(0, "a duration")?).map_err(|e| d.err(e))?);
+            }
             "internal" => {
                 if ctx != Ctx::Location {
                     return Err(d.err("`internal` is only allowed in location"));
@@ -1308,6 +1317,28 @@ fn parse_log_format(d: &Directive) -> Result<LogFormat, ConfigError> {
         return Err(d.err("log_format requires a format string"));
     }
     Ok(LogFormat::compile(name, fmt, json))
+}
+
+/// Parse nginx's `open_file_cache max=N [inactive=TIME]`.
+fn parse_open_file_cache(d: &Directive) -> Result<OpenFileCacheConf, ConfigError> {
+    let mut conf = OpenFileCacheConf {
+        max_entries: 1024,
+        inactive: Duration::from_secs(60),
+        valid: Duration::from_secs(60),
+    };
+    for arg in &d.args {
+        if let Some(v) = arg.strip_prefix("max=") {
+            conf.max_entries = parse_usize(v).map_err(|e| d.err(e))?;
+        } else if let Some(v) = arg.strip_prefix("inactive=") {
+            conf.inactive = parse_duration(v).map_err(|e| d.err(e))?;
+        } else {
+            return Err(d.err(format!("unknown open_file_cache option `{arg}`")));
+        }
+    }
+    if conf.max_entries == 0 {
+        return Err(d.err("open_file_cache max must be greater than zero"));
+    }
+    Ok(conf)
 }
 
 fn parse_listen(d: &Directive) -> Result<ListenConf, ConfigError> {

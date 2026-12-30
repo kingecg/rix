@@ -1,9 +1,13 @@
 //! Response filters: `add_header`, `expires`, cookie rewriting, gzip, Server.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_compression::tokio::bufread::GzipEncoder;
 use async_compression::Level;
+use bytes::Bytes;
+use dashmap::DashMap;
 use futures_util::TryStreamExt;
 use http::header::{
     CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPIRES, LAST_MODIFIED,
@@ -11,6 +15,7 @@ use http::header::{
 };
 use http::{HeaderValue, Response};
 use http_body_util::{BodyExt, StreamBody};
+use tokio::io::AsyncReadExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use rix_core::config::{ExpiresConf, ScopeConf};
@@ -19,10 +24,79 @@ use rix_core::vars::expand;
 
 use super::body::RixBody;
 use super::request::ReqState;
-use crate::runtime::HttpRuntime;
+use super::static_file::StaticCacheKey;
+
+/// Bodies up to this size may be compressed into the cache. Larger responses
+/// always stream.
+const GZIP_CACHE_MAX_BODY: usize = 1024 * 1024;
+
+/// Hard cap on the bytes held by the compressed-body cache.
+const GZIP_CACHE_BUDGET: usize = 16 * 1024 * 1024;
+
+/// Read size for the streaming gzip path.
+const GZIP_STREAM_CHUNK: usize = 32 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GzipKey {
+    path: PathBuf,
+    etag: String,
+    level: u32,
+}
+
+fn gzip_cache() -> &'static DashMap<GzipKey, Arc<Bytes>> {
+    static CACHE: OnceLock<DashMap<GzipKey, Arc<Bytes>>> = OnceLock::new();
+    CACHE.get_or_init(DashMap::new)
+}
+
+fn warming() -> &'static DashMap<GzipKey, ()> {
+    static WARMING: OnceLock<DashMap<GzipKey, ()>> = OnceLock::new();
+    WARMING.get_or_init(DashMap::new)
+}
+
+static GZIP_CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn gzip_cache_get(key: &GzipKey) -> Option<Arc<Bytes>> {
+    gzip_cache().get(key).map(|entry| Arc::clone(entry.value()))
+}
+
+fn gzip_cache_put(key: GzipKey, body: Arc<Bytes>) {
+    let len = body.len();
+    if GZIP_CACHED_BYTES.load(Ordering::Relaxed) + len > GZIP_CACHE_BUDGET {
+        return;
+    }
+    if let Some(old) = gzip_cache().insert(key, body) {
+        GZIP_CACHED_BYTES.fetch_sub(old.len(), Ordering::Relaxed);
+    }
+    GZIP_CACHED_BYTES.fetch_add(len, Ordering::Relaxed);
+}
+
+/// Compress the file behind `key` in the background so later requests can be
+/// answered from memory. One warm task per key at a time.
+fn warm_gzip_cache(key: GzipKey, level: u32) {
+    if warming().insert(key.clone(), ()).is_some() {
+        return;
+    }
+    tokio::spawn(async move {
+        let path = key.path.clone();
+        if let Ok(data) = tokio::fs::read(&path).await {
+            if let Ok(bytes) = gzip_bytes(&data, level).await {
+                gzip_cache_put(key.clone(), Arc::new(bytes));
+            }
+        }
+        warming().remove(&key);
+    });
+}
+
+/// Compress a fully buffered body.
+async fn gzip_bytes(raw: &[u8], level: u32) -> std::io::Result<Bytes> {
+    let mut encoder =
+        GzipEncoder::with_quality(tokio::io::BufReader::new(raw), Level::Precise(level as i32));
+    let mut out = Vec::with_capacity(raw.len() / 2 + 64);
+    encoder.read_to_end(&mut out).await?;
+    Ok(Bytes::from(out))
+}
 
 pub fn apply(
-    rt: &Arc<HttpRuntime>,
     req: &mut ReqState,
     resp: &mut Response<RixBody>,
     scope: &ScopeConf,
@@ -62,7 +136,7 @@ pub fn apply(
 
     rewrite_cookies(resp, scope);
 
-    maybe_gzip(req, resp, scope, rt);
+    maybe_gzip(req, resp, scope);
 
     let tokens = scope.server_tokens.unwrap_or(true);
     let value = if tokens {
@@ -177,7 +251,6 @@ fn maybe_gzip(
     req: &ReqState,
     resp: &mut Response<RixBody>,
     scope: &ScopeConf,
-    _rt: &Arc<HttpRuntime>,
 ) {
     let g = scope.gzip.effective();
     if !g.on || req.method == http::Method::HEAD {
@@ -221,13 +294,44 @@ fn maybe_gzip(
         }
     }
 
+    let declared_len = resp
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+
+    // Static files served through `open_file_cache` reuse a cached compressed
+    // representation. The key is the strong ETag, so a changed file never hits
+    // a stale entry. Misses stream as usual and warm the cache in the
+    // background for the next request.
+    let cache_key = resp.extensions().get::<StaticCacheKey>().cloned();
+    if let (Some(key), Some(len), Some(_)) = (cache_key, declared_len, scope.file_cache()) {
+        if len <= GZIP_CACHE_MAX_BODY {
+            let key = GzipKey {
+                path: key.path,
+                etag: key.etag,
+                level: g.comp_level,
+            };
+            if let Some(bytes) = gzip_cache_get(&key) {
+                let parts = std::mem::replace(resp, Response::new(super::body::empty()))
+                    .into_parts()
+                    .0;
+                *resp = gzip_response(parts, bytes, g.vary);
+                return;
+            }
+            warm_gzip_cache(key, g.comp_level);
+        }
+    }
+
     let placeholder = super::body::empty();
     let (parts, body) = std::mem::replace(resp, Response::new(placeholder)).into_parts();
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = StreamReader::new(stream);
     let encoder = GzipEncoder::with_quality(reader, Level::Precise(g.comp_level as i32));
     let body: RixBody = http_body_util::BodyExt::boxed(http_body_util::BodyExt::map_err(
-        StreamBody::new(ReaderStream::new(encoder).map_ok(http_body::Frame::data)),
+        StreamBody::new(
+            ReaderStream::with_capacity(encoder, GZIP_STREAM_CHUNK).map_ok(http_body::Frame::data),
+        ),
         |e| Box::new(e) as super::body::BoxError,
     ));
     let mut new_resp = Response::from_parts(parts, body);
@@ -244,6 +348,29 @@ fn maybe_gzip(
             .append(VARY, HeaderValue::from_static("Accept-Encoding"));
     }
     *resp = new_resp;
+}
+
+/// Wrap a fully compressed body, keeping the original status/headers.
+fn gzip_response(
+    mut parts: http::response::Parts,
+    body: Arc<Bytes>,
+    vary: bool,
+) -> Response<RixBody> {
+    let len = body.len();
+    parts.headers.remove(CONTENT_LENGTH);
+    parts
+        .headers
+        .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    if vary {
+        parts
+            .headers
+            .append(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    parts.headers.remove(ETAG);
+    let mut resp = Response::from_parts(parts, super::body::full((*body).clone()));
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp
 }
 
 /// Remove the strong ETag when the representation is transformed.
