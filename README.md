@@ -12,6 +12,11 @@ HTTP/1.1 · h2 · h2c · HTTP/3 同端口 ｜ 内置 ACME 自动证书 ｜ 插�
 
 ## 30 秒试一下
 
+三种方式任选：预编译二进制、容器镜像、源码编译。
+
+**预编译二进制**（Linux x86_64 / aarch64，Windows x86_64 / aarch64）：
+[Releases](https://github.com/kingecg/rix/releases/latest) · **容器镜像** `ghcr.io/kingecg/rix:latest`
+
 ```bash
 # 拿你现有的 nginx.conf 校验一遍（不会启动服务）
 rix -c /etc/nginx/nginx.conf -t
@@ -28,7 +33,7 @@ docker run --rm -p 8080:8080 \
   ghcr.io/kingecg/rix:latest -c /etc/rix/nginx.conf
 ```
 
-从源码：
+从源码（macOS 目前未提供预编译产物，需自行编译）：
 
 ```bash
 cargo build --workspace --release
