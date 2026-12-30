@@ -25,6 +25,7 @@ quinn = { workspace = true }
 h3 = { workspace = true }
 h3-quinn = { workspace = true }
 async-compression = { workspace = true }
+flate2 = { version = "1", features = ["zlib-rs"] }
 regex = { workspace = true }
 ipnet = { workspace = true }
 mime_guess = { workspace = true }

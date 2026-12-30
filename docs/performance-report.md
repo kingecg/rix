@@ -263,3 +263,19 @@ http {
 - TLS/HTTP/2/HTTP/3 依旧不适用：`sendfile` 无法穿透 TLS 加密，h2/h3 各自编码器也不暴露 socket fd；这些路径保持原实现。
 
 **回归**：`cargo test --workspace` 连跑两轮，18 个测试目标全部通过；`cargo clippy --all-targets -D warnings` 干净。一次全量并行运行中 `auth_basic_deny_and_rate_limit` 曾偶发失败一次（空响应，疑似端口/时序竞争），单测与全量重复 5 次均未复现。
+
+## 附录 E：gzip 压缩后端替换（zlib-rs）
+
+附录 C/D 把 gzip 差距归因到压缩后端而非编码器。本附录做同环境 A/B 验证：`async-compression` 经 `flate2` 选择 deflate 实现，在 `crates/rix-server` 中显式启用 `flate2` 的 `zlib-rs` 后端即可完成替换，无需改动调用代码。
+
+**同环境 A/B（`wrk -t2 -c64 -d8s`，`Accept-Encoding: gzip`，同机 nginx 对照）**
+
+| 后端 | gzip RPS（两次） | 未压缩 `app.js` |
+| --- | --- | --- |
+| miniz_oxide（默认） | 19 872 / 17 762 | 82 315 |
+| zlib-rs | 32 433 / 32 633（复测 33 640） | 83 596 |
+| nginx（zlib） | 50 038 | — |
+
+- gzip 吞吐提升约 1.7×，未压缩路径无变化，说明收益来自压缩实现本身。
+- 与 nginx 仍有约 1.5× 差距：nginx 使用 C 实现的 zlib，且分配/初始化路径更精简；继续逼近需要换成 zlib-ng（需 C 工具链）或复用压缩上下文，属可选优化。
+- 回归：`cargo test --workspace` 18 个目标全过（gzip 用例仍校验 `content-encoding`、gzip 魔数与解压后内容），`clippy -D warnings` 干净。
