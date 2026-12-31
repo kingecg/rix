@@ -1,6 +1,14 @@
-RIX 的第三个版本。功能面没有新增指令，这一版几乎全部是性能：明文 HTTP/1.1 快路径、静态文件 `sendfile`、可复用的 `open_file_cache`、更快的 gzip 后端。配套给出了一份同机 nginx 对照的压测报告。
+RIX 的第四个版本。相对 v0.1.2 只有一处行为修正，其余功能与性能数据不变。
 
-## 本版变化
+## v0.1.3 变更
+
+**代理先缓冲再联系上游**：请求体没有 `Content-Length`（chunked / HTTP/2）时，v0.1.2 是一边流式转发一边判 `client_max_body_size`。如果上游抢先回包（例如只读请求头就返回 200），超限请求会被放行。现在改为先在本地缓冲并按上限校验，超限直接返回 413、不联系上游，与 nginx 默认的 `proxy_request_buffering on` 一致。
+
+带 `Content-Length` 的请求不受影响：仍先按长度校验，再流式转发。代价是无长度请求体最多会占用 `client_max_body_size` 大小的内存，且 `proxy_request_buffering off` 目前仍然没有效果。
+
+这一版同时修掉了 CI 上 `chunked_body_over_limit_returns_413` 的偶发失败（就是上面这个竞态）。
+
+## v0.1.2 的主要变化（性能）
 
 ### 明文 HTTP/1.1 快路径
 
@@ -63,7 +71,7 @@ cargo install xrix
 **容器镜像**
 
 ```bash
-docker pull ghcr.io/kingecg/rix:0.1.2
+docker pull ghcr.io/kingecg/rix:0.1.3
 ```
 
 > macOS 暂未提供预编译产物（GitHub 免费额度的 macOS runner 排队太久），请自行 `cargo build --workspace --release`。
