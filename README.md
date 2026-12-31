@@ -122,7 +122,7 @@ rix/
 
 ```bash
 cargo build --workspace --release
-./target/release/xrix --version       # xrix 0.1.0 (x86_64-unknown-linux-gnu, release)
+./target/release/xrix --version       # xrix 0.1.3 (x86_64-unknown-linux-gnu, release)
 ./target/release/xrix --build-info    # 目标三元组、OS/架构、profile、插件后缀
 ```
 
