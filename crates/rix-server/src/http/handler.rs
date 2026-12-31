@@ -413,10 +413,14 @@ async fn serve(
                     .clone()
                     .or_else(|| scope.proxy.pass.clone());
                 if let Some(pass) = pass {
+                    let buffered = match buffer_undeclared_body(req, body.take(), limit).await {
+                        Ok(b) => b,
+                        Err(()) => break 'handle error_page_body(413),
+                    };
                     proxy::proxy(
                         rt,
                         req,
-                        body.take().unwrap_or_else(empty),
+                        buffered.unwrap_or_else(empty),
                         on_upgrade.take(),
                         &pass,
                         scope,
@@ -729,10 +733,37 @@ async fn inspect_body(
     }
 }
 
+/// Buffer a proxied request body whose size is not declared.
+///
+/// nginx buffers proxied request bodies by default (`proxy_request_buffering`
+/// on) and enforces `client_max_body_size` before the upstream is contacted.
+/// Without that, a backend answering before the body has been forwarded would
+/// let an oversized chunked upload through. Bodies that declare a
+/// `Content-Length` are already checked against the limit and keep streaming,
+/// as do requests with `client_max_body_size 0`.
+async fn buffer_undeclared_body(
+    req: &ReqState,
+    body: Option<RixBody>,
+    limit: u64,
+) -> Result<Option<RixBody>, ()> {
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    if limit == 0 || declared_content_length(&req.headers).is_some() {
+        return Ok(Some(body));
+    }
+    match body.collect().await {
+        Ok(collected) => Ok(Some(super::body::full(collected.to_bytes()))),
+        Err(e) if super::body::is_body_too_large(&*e) => Err(()),
+        // A truncated or malformed upload forwards as an empty body, matching
+        // how the 413 probe treats non-limit read errors.
+        Err(_) => Ok(None),
+    }
+}
+
 /// Consume an unread body in the background so a keep-alive connection is not
 /// stalled by data the handler ignored.
-fn spawn_body_drain(body: RixBody) {
-    tokio::spawn(async move {
+fn spawn_body_drain(body: RixBody) {    tokio::spawn(async move {
         let _ = tokio::time::timeout(BODY_DRAIN_TIMEOUT, async move {
             let mut body = body;
             while let Some(frame) = body.frame().await {

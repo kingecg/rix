@@ -530,6 +530,13 @@ http {{
     }
     let text = String::from_utf8_lossy(&head);
     assert!(text.starts_with("HTTP/1.1 413"), "response: {text}");
+    // nginx buffers proxied bodies before contacting the upstream, so the
+    // oversize body is rejected without the backend ever seeing the request.
+    assert_eq!(
+        b.hits.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "upstream must not be contacted for an oversized body"
+    );
 }
 
 #[test]

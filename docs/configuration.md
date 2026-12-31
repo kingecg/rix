@@ -323,6 +323,11 @@ server/location 引用；引用不存在的 zone 会告警。
 | `proxy_ssl_server_name on\|off` | 解析保存（当前始终以上游主机名做 SNI） |
 | `proxy_buffering on\|off` | 解析保存（响应始终流式转发） |
 
+请求体：带 `Content-Length` 的请求按该长度先校验 `client_max_body_size` 再流式转发；
+没有长度的请求体（chunked / HTTP/2）会先缓冲到内存并按上限校验，超限直接返回 413、
+不联系上游（对齐 nginx 默认的 `proxy_request_buffering on`）。因此 `proxy_request_buffering off`
+目前没有效果，且无长度请求体的内存占用以 `client_max_body_size` 为上限。
+
 `proxy_pass` 的 URI 规则：
 
 ```nginx
