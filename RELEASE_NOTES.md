@@ -1,10 +1,45 @@
-RIX 的第二个版本。功能与 v0.1.0 完全相同，只做了一件事：把包名和可执行文件统一成 `xrix`。
+RIX 的第三个版本。功能面没有新增指令，这一版几乎全部是性能：明文 HTTP/1.1 快路径、静态文件 `sendfile`、可复用的 `open_file_cache`、更快的 gzip 后端。配套给出了一份同机 nginx 对照的压测报告。
 
-## 为什么改名
+## 本版变化
 
-`rix` 这个名字在 crates.io 上被一个 2018 年的 Matrix 客户端占用了（0.3.0，七千多次下载），没法沿用。
+### 明文 HTTP/1.1 快路径
 
-改的只有两处：crates.io 包名、可执行文件名。仓库名、品牌名 RIX、插件模块名（`rix_mod_*`）、配置指令（`rix_module`）全部不变——你现有的 nginx.conf 一行都不用动。
+新增 `fastpath`：只用 `httparse` 解析请求头，命中 `GET`/`HEAD` 时自己拼响应，绕过 hyper 的服务层与 body 装箱。任何一边不满足（非明文、非 GET/HEAD、需要代理/升级、插件介入等）就把已读的字节原样交回 hyper，语义与之前完全一致，可以随时回退。
+
+快路径可用 `RIX_FASTPATH=off` 关闭，便于对照排查。
+
+### 静态文件走 sendfile
+
+响应体从「一律装箱的流」改成可识别的枚举 `RixBody`：静态文件响应直接持有描述符与区间，连接层用 `sendfile(2)` 交给内核（单次上限 1 MiB），小文件则一次 `write` 直接出。省掉用户态缓冲区与一次多余的写。
+
+### open_file_cache 重写
+
+`open_file_cache max=N inactive=T` / `open_file_cache_valid T` 现在会真正复用打开的文件描述符与已校验元数据（大小、mtime、ETag）：`valid` 内不再 `open` + `stat`，`max` 满时按 LRU 淘汰，文件变化会重新打开并生成新 ETag。实现见 `crates/rix-server/src/http/file_cache.rs`。
+
+### gzip 后端换成 zlib-rs
+
+`flate2` 启用 `zlib-rs` 后端，调用代码不变。同环境 A/B：gzip 响应从约 17.8k–19.9k 提升到 32.4k–33.6k req/s。
+
+### 其它
+
+- Gitee 流水线的构建目标与产物名对齐 GitHub，四个目标统一走 cargo-zigbuild，产物要求从 glibc 2.34 回到 2.17。
+- 新增性能测试报告 `docs/performance-report.md`，含 nginx 对照数据、复现命令和两侧完整配置。
+
+## 性能（同机 nginx 1.24.0 对照）
+
+3 vCPU 共享云主机，`wrk 4.1.0`，keep-alive，每格 5 轮取中位数、两侧逐轮交替：
+
+| 场景 | 并发 | RIX | nginx | RIX / nginx |
+|---|---|---|---|---|
+| `/health`（`return 200`） | 128 | 90 365 req/s | 32 486 req/s | 2.78× |
+| `/index.html`（288 B） | 128 | 80 754 req/s | 31 577 req/s | 2.56× |
+| `/assets/app.js`（755 B） | 64 | 82 207 req/s | 35 906 req/s | 2.29× |
+| `app.js` + gzip | 128 | 40 705 req/s | 33 833 req/s | 1.20× |
+| `big.bin`（1 MiB） | 32 | 8 275 req/s（8.1 GiB/s） | 8 201 req/s（8.0 GiB/s） | 1.01× |
+
+1 MiB 大文件在 v0.1.1 上只有 753 req/s（nginx 的 8%），本版与 nginx 持平。gzip 仍是弱项，只领先 1.2 倍。
+
+已知问题：RIX 饱和后 p99 会稳定落在 20–30 ms（`return 200` 场景也一样），并发 1 时 p99 只有 111 µs。报告里记录了现象、数据与排查方向，尚未定位。
 
 ## 安装
 
@@ -28,7 +63,7 @@ cargo install xrix
 **容器镜像**
 
 ```bash
-docker pull ghcr.io/kingecg/rix:0.1.1
+docker pull ghcr.io/kingecg/rix:0.1.2
 ```
 
 > macOS 暂未提供预编译产物（GitHub 免费额度的 macOS runner 排队太久），请自行 `cargo build --workspace --release`。
@@ -41,6 +76,12 @@ xrix -c /etc/nginx/nginx.conf -t
 
 # 校验通过就跑
 xrix -c /etc/nginx/nginx.conf
+```
+
+想对比快路径的收益，可以用同一个配置跑两遍：
+
+```bash
+RIX_FASTPATH=off xrix -c examples/nginx.conf
 ```
 
 ## 能做什么
@@ -66,10 +107,7 @@ xrix -c /etc/nginx/nginx.conf
 - 插件 ABI 是同步调用，插件里不要做阻塞 IO
 - 监听地址变更需要重启
 - `if` 只支持受限形式，用于防盗链这类常见场景
-
-## 性能
-
-`docs/performance-report.md` 里有本机压测数据。但**这些数字不能和 nginx 比**——那份报告是在没装 nginx 的机器上跑的，没有同机基线，而且瓶颈在压测客户端而不是服务端（服务端只用到约 0.57 个核）。想要可信的对比，得在同一台机器上跑 wrk + nginx 做对照。
+- 快路径只覆盖明文 HTTP/1.1 的 `GET`/`HEAD`，其余请求仍走 hyper 原路径
 
 ## License
 

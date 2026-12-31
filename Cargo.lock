@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "rix-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "rix-log"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "rix-core",
@@ -1384,25 +1384,25 @@ dependencies = [
 
 [[package]]
 name = "rix-mod-autossl"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rix-plugin-api",
 ]
 
 [[package]]
 name = "rix-mod-hello"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rix-plugin-api",
 ]
 
 [[package]]
 name = "rix-plugin-api"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "rix-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "xrix"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
