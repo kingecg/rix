@@ -5,9 +5,12 @@
 #       zig 压缩包随仓库放在 .workflow/ 下，构建时直接解压使用。
 #       release 模式构建 4 个目标，打包后由 Gitee Release 插件发布。
 #
-# 目标矩阵：
+# 目标矩阵（与 GitHub Actions 侧保持完全一致）：
 #   Linux   amd64 / arm64   x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu（glibc >= 2.17）
 #   Windows amd64 / arm64   x86_64-pc-windows-gnullvm / aarch64-pc-windows-gnullvm
+#
+# 四个目标一律走 zigbuild，不用宿主 gcc 原生编译：原生编译会继承构建机的 glibc
+# （实测 2.34），而 README 承诺的是 glibc 2.17，老发行版直接跑不起来。
 #
 # 暂不产出 macOS 产物：darwin 目标链接时需要 macOS SDK 里的系统框架
 # （Security / CoreFoundation），纯 zig 交叉链接无法提供，需另备 SDK 或 macOS 构建机。
@@ -39,7 +42,7 @@ stages:
           set -eu
 
           # 带 .2.17 后缀的条目表示最低 glibc 版本，仅用于 zig；产物名会自动去掉后缀
-          TARGETS="x86_64-unknown-linux-gnu
+          TARGETS="x86_64-unknown-linux-gnu.2.17
           aarch64-unknown-linux-gnu.2.17
           x86_64-pc-windows-gnullvm
           aarch64-pc-windows-gnullvm"
@@ -103,32 +106,24 @@ stages:
 
           # ---- 6. 逐目标构建 + 打包 ----
           # 归档直接放在仓库根目录：产物暂存与 release 插件都按相对路径查找文件，
-          # 放根目录可避免暂存/还原时对 ./dist/release 这类目录的路径歧义
+          # 放根目录可避免暂存/还原时对 ./dist/release 这类目录的路径歧义。
+          # 暂存目录名用 xrix-<target>，与 GitHub Actions 产物的解压目录保持一致。
           STAGE_ROOT=dist/stage
-          rm -rf "$STAGE_ROOT" xrix-*.tar.gz xrix-*.zip xrix-release-note.md
+          rm -rf "$STAGE_ROOT" xrix-*.tar.gz xrix-*.zip
           mkdir -p "$STAGE_ROOT"
 
           for t in $TARGETS; do
             base=${t%%.*}
             out="target/$base/release"
-            echo "==> $base"
+            echo "==> $base  (zigbuild --target $t)"
 
-            if [ "$base" = "$HOST" ]; then
-              cargo build --release --locked --target "$base" -p xrix
-            else
-              cargo zigbuild --release --locked --target "$t" -p xrix
-            fi
+            cargo zigbuild --release --locked --target "$t" -p xrix
 
             # 动态模块（cdylib）尽力而为：某个目标链接失败不影响主程序发布
-            if [ "$base" = "$HOST" ]; then
-              cargo build --release --locked --target "$base" -p rix-mod-hello -p rix-mod-autossl \
-                || echo "!! $base：模块编译失败，产物不含 modules/"
-            else
-              cargo zigbuild --release --locked --target "$t" -p rix-mod-hello -p rix-mod-autossl \
-                || echo "!! $base：模块编译失败，产物不含 modules/"
-            fi
+            cargo zigbuild --release --locked --target "$t" -p rix-mod-hello -p rix-mod-autossl \
+              || echo "!! $base：模块编译失败，产物不含 modules/"
 
-            stage="$STAGE_ROOT/$base"
+            stage="$STAGE_ROOT/xrix-$base"
             mkdir -p "$stage/modules"
             case "$base" in
               *windows*) cp "$out/xrix.exe" "$stage/"; lib_prefix=""; lib_ext=dll ;;
@@ -143,36 +138,24 @@ stages:
             cp LICENSE README.md "$stage/"
 
             case "$base" in
-              *windows*) (cd "$STAGE_ROOT" && zip -qr "../../xrix-$base.zip" "$base") ;;
-              *)         (cd "$STAGE_ROOT" && tar -czf "../../xrix-$base.tar.gz" "$base") ;;
+              *windows*) (cd "$STAGE_ROOT" && zip -qr "../../xrix-$base.zip" "xrix-$base") ;;
+              *)         (cd "$STAGE_ROOT" && tar -czf "../../xrix-$base.tar.gz" "xrix-$base") ;;
             esac
           done
 
-          # ---- 7. 发行说明（release@gitee 的 description 读取该文件）----
-          cat > xrix-release-note.md <<NOTE_EOF
-          # RIX $TAG
-
-          - 版本：$VERSION
-          - 提交：${GITEE_COMMIT:-unknown}
-          - 构建号：${GITEE_PIPELINE_BUILD_NUMBER:-unknown}
-          - 工具链：$(rustc --version)
-
-          ## 下载
-
-          | 文件 | 目标平台 |
-          | --- | --- |
-          | xrix-x86_64-unknown-linux-gnu.tar.gz | Linux amd64（glibc >= 2.17） |
-          | xrix-aarch64-unknown-linux-gnu.tar.gz | Linux arm64（glibc >= 2.17） |
-          | xrix-x86_64-pc-windows-gnullvm.zip | Windows amd64 |
-          | xrix-aarch64-pc-windows-gnullvm.zip | Windows arm64 |
-
-          压缩包内包含 xrix 可执行文件、modules/ 动态模块、LICENSE 与 README。
-          当前暂不提供 macOS 产物。
-          NOTE_EOF
+          # ---- 7. 发行说明 ----
+          # release@gitee 的 description 读的是「流水线运行时 commit 仓库里的文件」，
+          # 不是构建产物。所以说明必须是仓库里的静态文件，发版前手动更新内容。
+          if [ -f RELEASE_NOTES.md ]; then
+            echo "---- 发行说明取自仓库内 RELEASE_NOTES.md ----"
+            head -3 RELEASE_NOTES.md
+          else
+            echo "!! 仓库缺少 RELEASE_NOTES.md，Gitee Release 正文会为空" >&2
+          fi
 
           echo "---- 构建产物（仓库根目录）----"
           pwd
-          ls -lh xrix-*.tar.gz xrix-*.zip xrix-release-note.md
+          ls -lh xrix-*.tar.gz xrix-*.zip
         artifacts:
           - name: RIX_ARTIFACTS
             path:
@@ -180,7 +163,6 @@ stages:
               - xrix-aarch64-unknown-linux-gnu.tar.gz
               - xrix-x86_64-pc-windows-gnullvm.zip
               - xrix-aarch64-pc-windows-gnullvm.zip
-              - xrix-release-note.md
 
   - name: release
     displayName: 创建发行版
@@ -191,7 +173,7 @@ stages:
         name: release_gitee
         displayName: Gitee Release
         releaseName: RIX ${RIX_TAG}
-        description: xrix-release-note.md
+        description: RELEASE_NOTES.md
         tagName: ${RIX_TAG}
         upstreamArtifact:
           - RIX_ARTIFACTS
