@@ -9,12 +9,15 @@ pub struct LocationRt {
     pub conf: Arc<LocationConf>,
     pub access_log: Arc<rix_log::AccessLogger>,
     pub children: Vec<Arc<LocationRt>>,
+    pub file_cache: Option<Arc<crate::http::file_cache::FileCache>>,
 }
 
 pub struct ServerRuntime {
     pub conf: Arc<ServerConf>,
     pub access_log: Arc<rix_log::AccessLogger>,
     pub locations: Vec<Arc<LocationRt>>,
+    /// `open_file_cache` for this scope (inherited by locations unless overridden).
+    pub file_cache: Option<Arc<crate::http::file_cache::FileCache>>,
     /// Set when a plugin requested automatic certificates (`autossl`).
     pub acme: Option<Arc<crate::acme::AcmeRuntime>>,
 }
@@ -252,6 +255,7 @@ mod tests {
             conf: Arc::new(conf),
             access_log: Arc::new(AccessLogger::new(&[], &Default::default()).unwrap()),
             locations: Vec::new(),
+            file_cache: None,
             acme: None,
         })
     }
@@ -263,6 +267,7 @@ mod tests {
                     conf: Arc::new(l.clone()),
                     access_log: Arc::new(AccessLogger::new(&[], &Default::default()).unwrap()),
                     children: runtime_locations(&l.children),
+                    file_cache: None,
                 })
             })
             .collect()
@@ -284,6 +289,7 @@ mod tests {
             conf: Arc::clone(&srv.conf),
             access_log: Arc::clone(&srv.access_log),
             locations: runtime_locations(&locs),
+            file_cache: None,
             acme: None,
         };
         let router = Router::new(&[Arc::new(rt)]);

@@ -42,7 +42,42 @@ pub async fn handle(
     body: RixBody,
     on_upgrade: Option<OnUpgrade>,
 ) -> Response<RixBody> {
-    handle_inner(rt, input, Some(body), None, false, on_upgrade).await
+    wrap_logged(handle_inner(rt, input, Some(body), None, false, on_upgrade).await)
+}
+
+/// Run the pipeline without attaching the access-log callback to the body.
+///
+/// The plaintext fast path needs to inspect the body before committing to a
+/// response; it logs through [`PendingLog`] once `sendfile` finishes, and drops
+/// the result untouched when it falls back to hyper (which would log again).
+pub async fn handle_finished(rt: Arc<HttpRuntime>, input: ReqInput) -> Finished {
+    handle_inner(rt, input, Some(super::body::empty()), None, false, None).await
+}
+
+/// Access-log entry deferred until the body has been written.
+pub struct PendingLog {
+    req: ReqState,
+    logger: Arc<rix_log::AccessLogger>,
+}
+
+impl PendingLog {
+    pub fn finish(mut self, body_bytes: u64) {
+        self.req.body_bytes_sent = body_bytes;
+        self.req.bytes_sent = body_bytes + 128;
+        self.logger.log(&self.req);
+    }
+}
+
+pub struct Finished {
+    pub resp: Response<RixBody>,
+    pub log: PendingLog,
+}
+
+fn wrap_logged(finished: Finished) -> Response<RixBody> {
+    let Finished { mut resp, log } = finished;
+    let body = std::mem::replace(resp.body_mut(), super::body::empty());
+    *resp.body_mut() = super::body::with_on_end(body, move |bytes| log.finish(bytes));
+    resp
 }
 
 /// Run the normal response pipeline for a request whose body was already
@@ -50,7 +85,9 @@ pub async fn handle(
 pub async fn handle_body_too_large(rt: Arc<HttpRuntime>, input: ReqInput) -> Response<RixBody> {
     // The limit that rejected the body came from the matched location, so the
     // 413 is rendered with that location's error_page/add_header as well.
-    handle_inner(rt, input, None, Some(error_page_body(413)), true, None).await
+    wrap_logged(
+        handle_inner(rt, input, None, Some(error_page_body(413)), true, None).await,
+    )
 }
 
 async fn handle_inner(
@@ -60,7 +97,7 @@ async fn handle_inner(
     pre: Option<Response<RixBody>>,
     pre_matches_location: bool,
     on_upgrade: Option<OnUpgrade>,
-) -> Response<RixBody> {
+) -> Finished {
     let mut leftover = body;
     // ACME HTTP-01 validation is answered before plugin/location processing so
     // it works even while the certificate for the domain is still pending.
@@ -140,14 +177,10 @@ async fn handle_inner(
     // `body_bytes_sent` can only be known once the body has actually been sent
     // (gzip removes Content-Length; proxy responses stream), so the access log
     // entry is written when the body finishes.
-    let mut log_req = req;
-    let body = std::mem::replace(resp.body_mut(), super::body::empty());
-    *resp.body_mut() = super::body::with_on_end(body, move |bytes| {
-        log_req.body_bytes_sent = bytes;
-        log_req.bytes_sent = bytes + 128;
-        logger.log(&log_req);
-    });
-    resp
+    Finished {
+        resp,
+        log: PendingLog { req, logger },
+    }
 }
 
 fn apply_maps(rt: &HttpRuntime, req: &mut ReqState) {
@@ -231,6 +264,10 @@ async fn serve(
             // An internal redirect re-matches the location, so a proxy target
             // chosen by a previous location's `if` must not leak into this one.
             req.if_proxy_pass = None;
+            let file_cache: Option<Arc<crate::http::file_cache::FileCache>> = m
+                .location
+                .and_then(|l| l.file_cache.clone())
+                .or_else(|| server.file_cache.clone());
 
             resp = 'handle: {
                 // Request body size is rejected before any rewrite/handler phase
@@ -388,15 +425,22 @@ async fn serve(
                     )
                     .await
                 } else if let Some(tf) = &scope.try_files {
-                    match static_file::try_files(req, scope, &m.prefix, &tf.items).await {
-                        static_file::TryFilesResult::File(path, meta) => {
+                    match static_file::try_files(
+                        req,
+                        scope,
+                        &m.prefix,
+                        &tf.items,
+                        file_cache.as_deref(),
+                    )
+                    .await
+                    {
+                        static_file::TryFilesResult::File(path) => {
                             static_file::serve_file(
                                 req,
                                 &path,
-                                &meta,
+                                file_cache.as_deref(),
                                 &rt.types,
                                 &rt.default_type,
-                                scope,
                             )
                             .await
                         }
@@ -408,6 +452,7 @@ async fn serve(
                                 scope,
                                 &rt.types,
                                 &rt.default_type,
+                                file_cache.as_deref(),
                             )
                             .await
                         }
@@ -431,6 +476,7 @@ async fn serve(
                         &rt.default_type,
                         &m.prefix,
                         &m.matcher,
+                        file_cache.as_deref(),
                     )
                     .await
                 }
@@ -479,7 +525,7 @@ async fn serve(
             }
         }
 
-        filter::apply(req, &mut resp, scope, override_status);
+        filter::apply(rt, req, &mut resp, scope, override_status);
         drop(guards);
         return (resp, logger);
     }

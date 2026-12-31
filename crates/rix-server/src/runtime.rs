@@ -8,11 +8,31 @@ use rix_core::config::{AccessLogConf, HttpConf, LocationConf, ServerConf, Server
 use rix_log::{AccessLogger, ErrorLog};
 
 use crate::acme::AcmeRuntime;
+use crate::http::file_cache::{CacheConfig, FileCache};
 use crate::http::proxy::ProxyClient;
 use crate::lb::Upstream;
 use crate::plugin::PluginRegistry;
 use crate::router::{LocationRt, Router, ServerRuntime};
 use crate::security::{ConnLimiter, Htpasswd, RateLimiter};
+
+/// One `open_file_cache` instance per distinct parameter set; scopes that
+/// resolve to the same `max`/`inactive`/`valid` share it.
+type FileCaches = HashMap<(usize, u64, u64), Arc<FileCache>>;
+
+fn file_cache_for(
+    conf: &rix_core::config::OpenFileCacheConf,
+    caches: &mut FileCaches,
+) -> Option<Arc<FileCache>> {
+    let cfg = CacheConfig::from_conf(conf)?;
+    let key = (
+        cfg.max,
+        cfg.inactive.as_millis() as u64,
+        cfg.valid.as_millis() as u64,
+    );
+    Some(Arc::clone(
+        caches.entry(key).or_insert_with(|| FileCache::new(cfg)),
+    ))
+}
 
 pub struct RateLimiterInstance {
     pub limiter: Arc<RateLimiter>,
@@ -81,6 +101,7 @@ pub fn build_http_runtime(
         formats: &http.log_formats,
         map: HashMap::new(),
     };
+    let mut file_caches = FileCaches::new();
     let mut auth_paths: Vec<PathBuf> = Vec::new();
 
     let mut servers = Vec::new();
@@ -94,12 +115,20 @@ pub fn build_http_runtime(
         .any(|l| l.port == 80 && !l.quic);
     for srv in &http.servers {
         let access_log = cache.get(&srv.scope.access_log)?;
-        let locations = build_locations(srv, &srv.locations, &mut cache, &mut auth_paths)?;
+        let file_cache = file_cache_for(&srv.scope.open_file_cache, &mut file_caches);
+        let locations = build_locations(
+            srv,
+            &srv.locations,
+            &mut cache,
+            &mut auth_paths,
+            &mut file_caches,
+        )?;
         collect_auth(&srv.scope, &mut auth_paths);
         let acme = build_acme(srv, &plugins, &error_log, prefix, plain_http_on_80)?;
         servers.push(Arc::new(ServerRuntime {
             conf: Arc::clone(srv),
             access_log,
+            file_cache,
             locations,
             acme,
         }));
@@ -136,6 +165,7 @@ pub fn build_http_runtime(
     }
 
     let fallback_logger = cache.get(&http.scope.access_log)?;
+    let fallback_cache = file_cache_for(&http.scope.open_file_cache, &mut file_caches);
     let fallback = Arc::new(ServerRuntime {
         conf: Arc::new(ServerConf {
             id: usize::MAX,
@@ -150,6 +180,7 @@ pub fn build_http_runtime(
         }),
         access_log: fallback_logger,
         locations: Vec::new(),
+        file_cache: fallback_cache,
         acme: None,
     });
 
@@ -177,16 +208,25 @@ fn build_locations(
     locs: &[LocationConf],
     cache: &mut LoggerCache,
     auth_paths: &mut Vec<PathBuf>,
+    file_caches: &mut FileCaches,
 ) -> anyhow::Result<Vec<Arc<LocationRt>>> {
     let mut out = Vec::new();
     for loc in locs {
         let access_log = cache.get(&loc.scope.access_log)?;
+        let file_cache = file_cache_for(&loc.scope.open_file_cache, file_caches);
         collect_auth(&loc.scope, auth_paths);
-        let children = build_locations(srv, &loc.children, cache, auth_paths)?;
+        let children = build_locations(
+            srv,
+            &loc.children,
+            cache,
+            auth_paths,
+            file_caches,
+        )?;
         out.push(Arc::new(LocationRt {
             conf: Arc::new(loc.clone()),
             access_log,
             children,
+            file_cache,
         }));
     }
     let _ = srv;

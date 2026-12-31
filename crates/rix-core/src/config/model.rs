@@ -145,20 +145,6 @@ impl GzipConf {
     }
 }
 
-/// `open_file_cache` settings. `None` on [`ScopeConf`] means the cache is off,
-/// matching nginx's default.
-#[derive(Debug, Clone, Copy)]
-pub struct OpenFileCacheConf {
-    /// Upper bound on cached entries (`max=`).
-    pub max_entries: usize,
-    /// Entries unused for this long are dropped when the cache is full
-    /// (`inactive=`).
-    pub inactive: Duration,
-    /// Metadata older than this is refreshed on the next request
-    /// (`open_file_cache_valid`).
-    pub valid: Duration,
-}
-
 /// Resolved gzip settings used by the runtime.
 #[derive(Debug, Clone)]
 pub struct GzipConfig {
@@ -426,6 +412,15 @@ pub struct IfConf {
     pub actions: Vec<IfAction>,
 }
 
+/// `open_file_cache` settings; unset fields inherit from the enclosing scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenFileCacheConf {
+    /// `max=` entries, `Some(0)` means `off`.
+    pub max: Option<usize>,
+    pub inactive: Option<Duration>,
+    pub valid: Option<Duration>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScopeConf {
     pub root: Option<PathBuf>,
@@ -435,6 +430,7 @@ pub struct ScopeConf {
     pub access_log: Option<Vec<AccessLogConf>>,
     pub error_pages: Vec<ErrorPageConf>,
     pub client_max_body_size: Option<u64>,
+    pub open_file_cache: OpenFileCacheConf,
     pub gzip: GzipConf,
     pub add_headers: Vec<HeaderOp>,
     pub expires: Option<ExpiresConf>,
@@ -455,21 +451,6 @@ pub struct ScopeConf {
     pub keepalive_requests: Option<u64>,
     pub client_header_timeout: Option<Duration>,
     pub server_tokens: Option<bool>,
-    pub open_file_cache: Option<OpenFileCacheConf>,
-    pub open_file_cache_valid: Option<Duration>,
-}
-
-impl ScopeConf {
-    /// Effective file cache settings; `open_file_cache_valid` only matters when
-    /// `open_file_cache` is enabled, like nginx.
-    pub fn file_cache(&self) -> Option<OpenFileCacheConf> {
-        self.open_file_cache.map(|mut c| {
-            if let Some(valid) = self.open_file_cache_valid {
-                c.valid = valid;
-            }
-            c
-        })
-    }
 }
 
 impl ScopeConf {
@@ -493,9 +474,7 @@ impl ScopeConf {
             keepalive_timeout,
             keepalive_requests,
             client_header_timeout,
-            server_tokens,
-            open_file_cache,
-            open_file_cache_valid
+            server_tokens
         );
         if child.alias.is_some() {
             out.alias = child.alias.clone();
@@ -532,6 +511,15 @@ impl ScopeConf {
         }
         if !child.limit_conns.is_empty() {
             out.limit_conns = child.limit_conns.clone();
+        }
+        if child.open_file_cache.max.is_some() {
+            out.open_file_cache.max = child.open_file_cache.max;
+        }
+        if child.open_file_cache.inactive.is_some() {
+            out.open_file_cache.inactive = child.open_file_cache.inactive;
+        }
+        if child.open_file_cache.valid.is_some() {
+            out.open_file_cache.valid = child.open_file_cache.valid;
         }
         out.internal = parent.internal || child.internal;
         out.gzip = child.gzip.clone();

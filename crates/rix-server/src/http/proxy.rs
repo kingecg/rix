@@ -799,7 +799,7 @@ pub async fn proxy(
                 let body = if status == 101 {
                     empty()
                 } else {
-                    incoming.map_err(|e| Box::new(e) as BoxError).boxed()
+                    RixBody::erased(incoming.map_err(|e| Box::new(e) as BoxError))
                 };
                 let mut out = Response::new(body);
                 *out.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);

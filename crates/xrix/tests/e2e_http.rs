@@ -139,61 +139,6 @@ fn static_files_conditional_range_and_gzip() {
 }
 
 #[test]
-fn open_file_cache_serves_cached_bodies_and_gzip() {
-    let port = free_port();
-    let js = big_js();
-    let files = [
-        ("html/index.html", "<h1>RIX</h1>"),
-        ("html/assets/app.js", js.as_str()),
-    ];
-    let conf = static_config(port).replace(
-        "    gzip on;",
-        "    open_file_cache max=64 inactive=60s;\n    open_file_cache_valid 60s;\n\n    gzip on;",
-    );
-    let _srv = Server::start(&files, &conf, port);
-
-    let r = get(port, "/assets/app.js");
-    assert_eq!(r.status, 200);
-    assert_eq!(r.text(), js, "cached body must match the file");
-    let r = get(port, "/assets/app.js");
-    assert_eq!((r.status, r.text()), (200, js.clone()));
-    assert_eq!(
-        r.header("content-length"),
-        Some(js.len().to_string().as_str())
-    );
-
-    // Ranges are sliced out of the cached body.
-    let r = get_with(port, "/assets/app.js", &[("Range", "bytes=0-9")]);
-    assert_eq!(r.status, 206);
-    assert_eq!(r.body.len(), 10);
-
-    // The first gzip request streams and warms the compressed cache; the next
-    // one is served from memory with a known length.
-    let first = get_with(port, "/assets/app.js", &[("Accept-Encoding", "gzip")]);
-    assert_eq!(first.header("content-encoding"), Some("gzip"));
-    let mut cached = None;
-    for _ in 0..100 {
-        let r = get_with(port, "/assets/app.js", &[("Accept-Encoding", "gzip")]);
-        if r.header("content-length").is_some() {
-            cached = Some(r);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let cached = cached.expect("gzip cache should be warmed");
-    assert_eq!(cached.header("content-encoding"), Some("gzip"));
-    assert_eq!(
-        cached.header("content-length"),
-        Some(cached.body.len().to_string().as_str())
-    );
-    assert!(
-        cached.body.len() < js.len(),
-        "compressed body should be smaller than the source"
-    );
-    assert_eq!(&cached.body[..2], &[0x1f, 0x8b], "gzip magic");
-}
-
-#[test]
 fn auth_basic_deny_and_rate_limit() {
     let port = free_port();
     let conf = format!(
@@ -673,5 +618,51 @@ http {{
     assert!(
         elapsed < Duration::from_secs(2),
         "response must not wait for the stalled body, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn open_file_cache_validates_and_serves_changes() {
+    let port = free_port();
+    let conf = format!(
+        r#"
+worker_processes 1;
+error_log logs/error.log info;
+events {{ worker_connections 128; }}
+
+http {{
+    default_type text/plain;
+    open_file_cache max=16 inactive=60s;
+    open_file_cache_valid 100ms;
+
+    server {{
+        listen 127.0.0.1:{port};
+        root html;
+        location / {{
+            try_files $uri =404;
+        }}
+    }}
+}}
+"#
+    );
+    let files = [("html/a.txt", "one")];
+    let srv = Server::start(&files, &conf, port);
+
+    let r = get(port, "/a.txt");
+    assert_eq!((r.status, r.text().as_str()), (200, "one"));
+    let etag = r.header("etag").expect("etag").to_string();
+
+    // Conditional and range requests still work through the cached descriptor.
+    assert_eq!(
+        get_with(port, "/a.txt", &[("if-none-match", &etag)]).status,
+        304
+    );
+    let r = get_with(port, "/a.txt", &[("range", "bytes=1-2")]);
+    assert_eq!((r.status, r.text().as_str()), (206, "ne"));
+
+    std::fs::write(srv.dir.join("html/a.txt"), "three").unwrap();
+    wait_until(
+        || get(port, "/a.txt").text() == "three",
+        "cached file refreshed after open_file_cache_valid",
     );
 }

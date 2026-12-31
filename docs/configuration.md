@@ -223,6 +223,8 @@ main
 | `expires off\|max\|epoch\|[+-]time` | http/server/location | 不支持 `@时间点` 形式 |
 | `add_header NAME VALUE [always]` | http/server/location | `always` 表示错误响应也添加；值支持变量 |
 | `client_max_body_size SIZE` | http/server/location | 超过返回 413 |
+| `open_file_cache off\|max=N [inactive=TIME]` | http/server/location | 缓存静态文件的句柄与元数据；`max` 为条目上限，超过后按最近最少使用淘汰。默认 `off` |
+| `open_file_cache_valid TIME` | http/server/location | 缓存条目的元数据重新校验间隔，默认 60s；文件变化后最多延迟该时间生效 |
 | `default_type TYPE` | http/server/location | 无扩展名/未知类型的响应类型 |
 | `server_tokens on\|off` | http/server/location | `off` 时 `Server: xrix`，`on` 时 `xrix/版本` |
 | `send_timeout TIME` | http/server/location | 解析保存（当前未用于超时控制） |
@@ -245,21 +247,14 @@ main
 
 ### 4.5 open_file_cache
 
-| 指令 | 上下文 | 说明 |
-| --- | --- | --- |
-| `open_file_cache max=N [inactive=TIME]` | http/server/location | 开启静态文件缓存；默认关闭（与 nginx 一致） |
-| `open_file_cache_valid TIME` | http/server/location | 元数据有效期，默认 60s，仅在缓存开启时生效 |
-
 开启后 `root`/`alias` 下的静态文件会缓存：
 
-- 文件元数据（大小、mtime、ETag），在 `open_file_cache_valid` 内不再 `stat`；
-- **不超过 128 KB** 的文件内容，直接以内存 `Bytes` 响应（Range 请求从缓存切片）；
-- 静态文件的 gzip 结果（≤1 MB），压缩一次后按 `(路径, ETag, 级别)` 命中，首次未命中的
-  请求照常流式压缩，同时在后台预热缓存。
+- 已打开的文件描述符与元数据（大小、mtime、ETag），`valid` 内不再 `open` + `stat`；
+- 明文 HTTP/1.1 的 `GET`/`HEAD` 命中缓存时，响应体直接持有该描述符，由连接层用
+  `sendfile(2)` 交给内核，不再经用户态缓冲区拷贝。
 
-`valid` 到期后下一次请求重新 `stat`；文件变化会生成新 ETag，因此不会命中旧的压缩结果。
-`inactive` 用于缓存满（`max`）时淘汰最近未使用的条目。内容缓存有 32 MB、压缩缓存有 16 MB
-的进程内上限，超出后只保留元数据。
+`valid` 到期后下一次请求重新校验元数据，文件变化会重新打开并生成新 ETag；`inactive`
+用于缓存满（`max`）时淘汰最近未使用的条目。
 
 ```nginx
 open_file_cache max=1024 inactive=60s;

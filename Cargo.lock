@@ -1358,30 +1358,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xrix"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bytes",
- "clap",
- "h3",
- "h3-quinn",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "quinn",
- "rix-core",
- "rix-server",
- "rustls",
- "rustls-pemfile",
- "sha1",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
 name = "rix-core"
 version = "0.1.1"
 dependencies = [
@@ -1435,17 +1411,20 @@ dependencies = [
  "bcrypt",
  "bytes",
  "dashmap",
+ "flate2",
  "futures-util",
  "h3",
  "h3-quinn",
  "http",
  "http-body",
  "http-body-util",
+ "httparse",
  "httpdate",
  "hyper",
  "hyper-util",
  "instant-acme",
  "ipnet",
+ "libc",
  "libloading",
  "md-5",
  "mime_guess",
@@ -2241,6 +2220,30 @@ dependencies = [
  "rusticata-macros",
  "thiserror",
  "time",
+]
+
+[[package]]
+name = "xrix"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "h3",
+ "h3-quinn",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "quinn",
+ "rix-core",
+ "rix-server",
+ "rustls",
+ "rustls-pemfile",
+ "sha1",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
